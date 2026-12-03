@@ -104,12 +104,13 @@ pub fn list(cfg: &Config, data_dir: &Path, args: &ListArgs) -> Result<()> {
         .jobs_in_range(Some(since), None)?
         .into_iter()
         .filter_map(|job| {
-            let (grant, by) = attributor.attribute(&job);
+            let (shares, by) = attributor.attribute(&job);
             let keep = match (&args.grant, args.unassigned) {
-                (_, true) => grant == UNASSIGNED,
-                (Some(g), _) => &grant == g,
+                (_, true) => shares.contains(UNASSIGNED),
+                (Some(g), _) => shares.contains(g),
                 (None, false) => true,
             };
+            let grant = shares.display();
             keep.then(|| JobRow {
                 note: note_of(&job),
                 cpu_hours: job.cpu_hours(),

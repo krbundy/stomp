@@ -309,15 +309,12 @@ pub fn run(
         .prev_started_at
         .map(|t| t - cfg.scan.rctime_margin.as_secs() as i64);
     let rules = Rules::new(cfg, data_dir)?;
+    // Each grant directory's grant, or how a shared one is divided (`A@0.25+B@0.75`).
     let grant_dirs: HashMap<PathBuf, String> = cfg
-        .grants
-        .iter()
-        .flat_map(|g| {
-            g.dirs
-                .iter()
-                .filter(|d| d.exists)
-                .map(move |d| (d.path.clone(), g.id.clone()))
-        })
+        .claims()
+        .into_iter()
+        .filter(|c| c.dir.exists)
+        .filter_map(|c| Some((c.dir.path.clone(), c.shares.label()?)))
         .collect();
     let file_stats = meta.file_stats.then(FileStats::default);
     let started = Instant::now();
@@ -367,6 +364,9 @@ pub fn run(
                 return Err(e);
             }
         }
+    }
+    if let Some(stats) = &file_stats {
+        stats.divide_shared();
     }
     db.finish(
         &top_rows,

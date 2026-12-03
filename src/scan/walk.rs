@@ -22,6 +22,7 @@ use super::hist::{Agg, Count};
 use super::rules::Rules;
 use super::{DirRow, ExcludeKind, Role};
 use crate::fs::{Backend, Entry, Usage, read_entries};
+use crate::shares::Shares;
 
 /// Why a walk stopped early.
 #[derive(Debug)]
@@ -116,12 +117,55 @@ impl ScopeStats {
 }
 
 /// Statistics per scope: `("root", <root path>)` and `("grant", <grant id>)`.
+/// While walking, a shared directory's statistics are kept under its label
+/// (`A@0.25+B@0.75`) until [`divide_shared`](Self::divide_shared).
 #[derive(Default)]
 pub struct FileStats {
     pub scopes: Mutex<HashMap<(&'static str, String), ScopeStats>>,
 }
 
 impl FileStats {
+    /// Divides the file types of shared directories among their grants, by
+    /// their shares. Each grant's largest files include the shared
+    /// directory's, whole, since they're individual files.
+    pub fn divide_shared(&self) {
+        let mut scopes = self.scopes.lock().unwrap();
+        let labels: Vec<String> = scopes
+            .keys()
+            .filter(|(scope, name)| *scope == "grant" && !Shares::from_label(name).is_whole())
+            .map(|(_, name)| name.clone())
+            .collect();
+        for label in labels {
+            let Some(stats) = scopes.remove(&("grant", label.clone())) else {
+                continue;
+            };
+            let shares = Shares::from_label(&label);
+            let mut parts: Vec<ScopeStats> = shares.ids().map(|_| ScopeStats::default()).collect();
+            for (ext, count) in &stats.extensions {
+                let (files, _) = shares.divide(count.files);
+                let (bytes, _) = shares.divide(count.bytes);
+                for (i, part) in parts.iter_mut().enumerate() {
+                    if files[i] > 0 || bytes[i] > 0 {
+                        part.extensions.insert(
+                            ext.clone(),
+                            Count {
+                                files: files[i],
+                                bytes: bytes[i],
+                            },
+                        );
+                    }
+                }
+            }
+            for (id, part) in shares.ids().zip(parts) {
+                let scope = scopes.entry(("grant", id.to_string())).or_default();
+                scope.merge(&part);
+                for Reverse((bytes, path, mtime)) in &stats.largest {
+                    scope.push_largest(*bytes, path.clone(), *mtime);
+                }
+            }
+        }
+    }
+
     fn record(&self, root: &str, grant: Option<&str>, local: &ScopeStats) {
         let mut scopes = self.scopes.lock().unwrap();
         scopes
@@ -162,7 +206,8 @@ pub fn extension(name: &OsStr) -> String {
 pub struct Walker<'a> {
     pub backend: &'a dyn Backend,
     pub rules: &'a Rules,
-    /// Grant directories and their grant IDs; these are never folded or excluded.
+    /// Grant directories and their grant IDs (or, for a shared directory, its
+    /// label: `A@0.25+B@0.75`); these are never folded or excluded.
     pub grant_dirs: &'a HashMap<PathBuf, String>,
     /// The previous scan and the reuse threshold: subtrees whose newest change
     /// is older than this (Unix seconds) are reused.

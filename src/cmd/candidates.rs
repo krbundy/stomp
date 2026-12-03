@@ -16,6 +16,7 @@ use crate::catalog::{Catalog, Proposal, ProposalSync, ScanInfo};
 use crate::config::{Config, LOCAL_DESTINATION};
 use crate::policy::{self, Inputs};
 use crate::scan::DirRow;
+use crate::shares::Shares;
 use crate::table::{Align, Table};
 use crate::tasks::Overrides;
 use crate::units::{format_bytes, format_count};
@@ -303,7 +304,9 @@ pub fn list(cfg: &Config, data_dir: &Path, args: &ListArgs) -> Result<()> {
                 ),
                 frees(p).map_or("?".into(), |b| format!("≈{}", format_bytes(b))),
                 p.destination.clone(),
-                p.grant.clone().unwrap_or_else(|| "—".into()),
+                p.grant
+                    .as_deref()
+                    .map_or("—".into(), |g| Shares::from_label(g).display()),
                 paths::display(&p.path),
                 why,
             ];

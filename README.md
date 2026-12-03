@@ -161,7 +161,7 @@ environments, caches, archives and archive proposals are marked.
 | `s` | sort by size, name, file count, or oldest first |
 | `i` | details and history: sizes from past scans and usage samples |
 | `c` | jobs, CPU-hours and GPU-hours per grant over 30 days |
-| `g` | add the directory to a grant or remove it (edits the config, keeping a `.bak`) |
+| `g` | add the directory to a grant, share it with another, or remove it (edits the config, keeping a `.bak`) |
 | `e` `a` `r` | estimate, archive or restore, through the same commands and questions as the CLI |
 | `?` `q` | help, quit |
 
@@ -265,8 +265,17 @@ toward it:
 id    = "GRANT-A"
 title = "Example grant"
 end   = 2027-06-30
-dirs  = ["~/project_alpha", "~/project_alpha_runs"]
+dirs  = ["~/project_alpha", "~/project_alpha_runs", "~/carbon_mapping@0.25"]
+
+[[grant]]
+id    = "GRANT-B"
+dirs  = ["~/carbon_mapping"]
 ```
+
+Grants can share a directory: list it in each. `@0.25` (or `@25%`) gives a
+grant that share of it, and grants without one split the rest evenly, so here
+`~/carbon_mapping` is 25% GRANT-A and 75% GRANT-B. Its storage, history and
+the hours of jobs run in it are all divided the same way.
 
 To attribute compute jobs, add one line to a job script:
 

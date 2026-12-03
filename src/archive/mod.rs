@@ -114,13 +114,16 @@ pub fn is_kept_records(archive_dir: &Path, data_dir: &Path) -> bool {
     archive_dir.starts_with(data_dir.join("manifests"))
 }
 
-/// A new archive ID: `<grant>-<yyyymmdd>-<6 hex>`.
+/// A new archive ID: `<grant>-<yyyymmdd>-<6 hex>`, where a directory several
+/// grants share is `shared`. `grant` is the archive's grant label.
 pub fn new_id(grant: Option<&str>) -> String {
     let now = jiff::Timestamp::now();
     let noise = (now.subsec_nanosecond() as u32) ^ std::process::id().rotate_left(13);
     format!(
         "{}-{}-{:06x}",
-        grant.unwrap_or("unassigned"),
+        grant.map_or("unassigned".to_string(), |g| {
+            crate::shares::Shares::from_label(g).name().to_string()
+        }),
         now.strftime("%Y%m%d"),
         noise & 0xff_ffff
     )

@@ -23,6 +23,7 @@ pub struct Proposal {
     pub policy: String,
     /// `propose` or `apply`.
     pub action: String,
+    /// The grant, or how a shared directory is divided (`A@0.25+B@0.75`).
     pub grant: Option<String>,
     pub destination: String,
     pub bytes: u64,

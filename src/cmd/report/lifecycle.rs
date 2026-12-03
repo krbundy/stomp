@@ -74,11 +74,10 @@ pub fn lifecycle(cfg: &Config, data_dir: &Path, format: Format) -> Result<()> {
             let (mut jobs_after, mut cpu_after) = (0, 0.0);
             if let Some(end) = end_ts {
                 for job in &jobs {
-                    if job.start_time.is_some_and(|s| s >= end)
-                        && attributor.attribute(job).0 == g.id
-                    {
+                    let share = attributor.attribute(job).0.share_of(&g.id);
+                    if job.start_time.is_some_and(|s| s >= end) && share > 0.0 {
                         jobs_after += 1;
-                        cpu_after += job.cpu_hours();
+                        cpu_after += job.cpu_hours() * share;
                     }
                 }
             }

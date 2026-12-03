@@ -16,6 +16,7 @@ use crate::archive::{
 use crate::config::{Config, LOCAL_DESTINATION};
 use crate::dest::{self, Destination};
 use crate::scan::rules::Rules;
+use crate::shares::Shares;
 use crate::table::{Align, Table};
 use crate::tasks::{self, Overrides, Status};
 use crate::units::{counted, format_bytes, format_count, format_duration, parse_size};
@@ -141,7 +142,8 @@ pub fn new_settings(
     chunk_size: Option<&str>,
     id: Option<String>,
 ) -> Result<Settings> {
-    let grant = cfg.grant_for(dir).map(|g| g.id.clone());
+    // The grant, or how a shared directory is divided (`A@0.25+B@0.75`).
+    let grant = cfg.shares_for(dir).label();
     Ok(Settings {
         id: id.unwrap_or_else(|| archive::new_id(grant.as_deref())),
         source: dir.to_path_buf(),
@@ -190,10 +192,9 @@ pub fn archive_here(cfg: &Config, data_dir: &Path, settings: &Settings) -> Resul
 
 fn print_intent(s: &Settings, resuming: bool, location: Option<&str>) {
     let shown = paths::display(&s.source);
-    let grant = s
-        .grant
-        .as_deref()
-        .map_or(String::new(), |g| format!(" (grant {g})"));
+    let grant = s.grant.as_deref().map_or(String::new(), |g| {
+        format!(" ({})", Shares::from_label(g).describe())
+    });
     if resuming {
         println!("Continue archiving {shown}{grant}, archive {}.", s.id);
         return;
@@ -329,10 +330,9 @@ fn plan_only(
         return Ok(ExitCode::SUCCESS);
     }
     let p = &plan.summary;
-    let grant = s
-        .grant
-        .as_deref()
-        .map_or(String::new(), |g| format!(" (grant {g})"));
+    let grant = s.grant.as_deref().map_or(String::new(), |g| {
+        format!(" ({})", Shares::from_label(g).describe())
+    });
     println!("Plan for archiving {}{grant}\n", paths::display(&s.source));
     let mut t = Table::new(&[("", Align::Left), ("", Align::Right), ("", Align::Left)]);
     t.row(vec![
@@ -793,7 +793,12 @@ pub fn show(cfg: &Config, data_dir: &Path, what: &str) -> Result<()> {
         match record {
             Record::Header(h) => {
                 let t = &h.totals;
-                println!("Grant      {}", h.grant.as_deref().unwrap_or("—"));
+                println!(
+                    "Grant      {}",
+                    h.grant
+                        .as_deref()
+                        .map_or("—".into(), |g| Shares::from_label(g).display())
+                );
                 println!(
                     "Created    {} by {} on {}",
                     short_local(&h.created_at),

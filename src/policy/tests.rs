@@ -381,3 +381,40 @@ fn estimates_find_files_in_folded_subdirectories() {
     let ratio = estimate_ratio(&runs, &rows, 3).expect("samples found in run_*/");
     assert!(ratio < 0.05, "text compressed to {ratio}");
 }
+
+#[test]
+fn shared_directories_end_when_all_their_grants_have() {
+    let f = Fixture::new();
+    let text = r#"
+        general.roots = ["ROOT"]
+        [[grant]]
+        id = "OLD"
+        end = 2025-06-30
+        dirs = ["ROOT/ended", "ROOT/active@0.25"]
+        [[grant]]
+        id = "OLDER"
+        end = 2024-12-31
+        dirs = ["ROOT/ended"]
+        [[grant]]
+        id = "NEW"
+        end = 2027-06-30
+        dirs = ["ROOT/active"]
+        [[policy]]
+        name = "ended"
+        match = { grant_ended_for = "90d" }
+        [[policy]]
+        name = "new"
+        match = { grant = "NEW", unchanged_for = "200d" }
+    "#
+    .replace("ROOT", f.root.to_str().unwrap());
+    let cfg = Config::parse(&text, Path::new("t.toml")).unwrap();
+    let mut found = run(&cfg, &standard_rows(&f), &[], &[]);
+    found.sort_by_key(|c| c.policy.clone());
+    // `active` is shared with NEW, which hasn't ended, so only `ended` is
+    // proposed for that; `match.grant` finds NEW's share of `active`.
+    assert_eq!(paths(&found, &f), ["ended", "active/runs"]);
+    assert_eq!(found[0].grant.as_deref(), Some("OLD@0.5+OLDER@0.5"));
+    assert_eq!(found[0].reason, "grants OLD and OLDER ended by 2025-06-30");
+    assert_eq!(found[1].policy, "new");
+    assert_eq!(found[1].grant.as_deref(), Some("OLD@0.25+NEW@0.75"));
+}

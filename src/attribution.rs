@@ -1,10 +1,12 @@
 //! Attributing storage usage to grants (§8 of the spec).
 //!
-//! Each grant directory is measured with its root's backend. Unassigned usage
+//! Each grant directory is measured once with its root's backend, and
+//! divided among the grants that share it (§7.3). Unassigned usage
 //! is measured directly: stomp walks down from the root, around claimed
 //! directories, and measures everything else. Computing it as total minus
 //! grants instead could go negative while Ceph's lazily updated totals lag.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -17,12 +19,16 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::fs::{Backend, BackendKind, Quota, Usage, read_entries};
 use crate::paths;
+use crate::shares::Shares;
 
 #[derive(Debug, Serialize)]
 pub struct Measurement {
     pub taken_at: Timestamp,
     pub roots: Vec<RootUsage>,
     pub grants: Vec<GrantUsage>,
+    /// Each grant directory once, measured whole, with how it's divided.
+    #[serde(skip)]
+    pub dirs: Vec<ClaimUsage>,
     pub warnings: Vec<String>,
 }
 
@@ -32,7 +38,13 @@ pub struct RootUsage {
     pub backend: BackendKind,
     /// Everything under the root: the grants' directories plus unassigned.
     pub total: Usage,
+    /// What no grant takes: everything outside grant directories, plus the
+    /// parts of grant directories their grants' shares leave over.
     pub unassigned: Usage,
+    /// Everything outside grant directories. The history records this, and
+    /// reports add the parts left over using the config of the time (§8.2).
+    #[serde(skip)]
+    pub outside: Usage,
     pub quota: Option<Quota>,
 }
 
@@ -48,7 +60,19 @@ pub struct DirUsage {
     pub path: PathBuf,
     /// Index of the root containing this directory.
     pub root: usize,
-    /// `None` when the directory is missing or couldn't be measured.
+    /// The grant's share of the directory: 1 unless it's shared (§7.3).
+    pub share: f64,
+    /// The grant's part of the directory's usage. `None` when the directory
+    /// is missing or couldn't be measured.
+    pub usage: Option<Usage>,
+}
+
+/// A grant directory measured whole.
+#[derive(Debug)]
+pub struct ClaimUsage {
+    pub path: PathBuf,
+    pub root: usize,
+    pub shares: Shares,
     pub usage: Option<Usage>,
 }
 
@@ -67,24 +91,42 @@ impl Measurement {
     }
 }
 
+/// Divides a directory's usage among the grants that share it (§8.1).
+/// Returns each grant's part and what's left unassigned.
+pub fn divide(usage: &Usage, shares: &Shares) -> (Vec<Usage>, Usage) {
+    let (bytes, rest_bytes) = shares.divide(usage.bytes);
+    let (files, rest_files) = shares.divide(usage.files);
+    let (unreadable, rest_unreadable) = shares.divide(usage.unreadable);
+    let part = |bytes, files, unreadable| Usage {
+        bytes,
+        files,
+        unreadable,
+        newest_change: usage.newest_change,
+    };
+    let parts = (0..bytes.len())
+        .map(|i| part(bytes[i], files[i], unreadable[i]))
+        .collect();
+    let rest = if rest_bytes == 0 && rest_files == 0 && rest_unreadable == 0 {
+        Usage::default()
+    } else {
+        part(rest_bytes, rest_files, rest_unreadable)
+    };
+    (parts, rest)
+}
+
 /// Measures every root and grant directory. `backends[i]` must serve `cfg.roots[i]`.
 pub fn measure(cfg: &Config, backends: &[Box<dyn Backend>]) -> Measurement {
     assert_eq!(cfg.roots.len(), backends.len(), "one backend per root");
     let taken_at = Timestamp::now();
     let mut warnings = Vec::new();
 
-    let targets: Vec<(usize, usize)> = cfg
-        .grants
-        .iter()
-        .enumerate()
-        .flat_map(|(gi, g)| (0..g.dirs.len()).map(move |di| (gi, di)))
-        .collect();
-    let results: Vec<io::Result<Usage>> = targets
+    // A shared directory is measured once and divided among its grants.
+    let claims = cfg.claims();
+    let results: Vec<io::Result<Usage>> = claims
         .par_iter()
-        .map(|&(gi, di)| {
-            let dir = &cfg.grants[gi].dirs[di];
-            if dir.exists {
-                backends[dir.root].usage(&dir.path)
+        .map(|c| {
+            if c.dir.exists {
+                backends[c.dir.root].usage(&c.dir.path)
             } else {
                 Err(io::Error::new(io::ErrorKind::NotFound, "does not exist"))
             }
@@ -100,27 +142,52 @@ pub fn measure(cfg: &Config, backends: &[Box<dyn Backend>]) -> Measurement {
             dirs: Vec::new(),
         })
         .collect();
-    for (&(gi, di), result) in targets.iter().zip(results) {
-        let dir = &cfg.grants[gi].dirs[di];
+    let index: HashMap<&str, usize> = cfg
+        .grants
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.id.as_str(), i))
+        .collect();
+    let mut left_over = vec![Usage::default(); cfg.roots.len()];
+    let mut dirs = Vec::new();
+    for (c, result) in claims.iter().zip(results) {
         let usage = match result {
-            Ok(u) => {
-                grants[gi].total.add(&u);
-                Some(u)
-            }
+            Ok(u) => Some(u),
             // Config validation already warned about missing directories.
-            Err(_) if !dir.exists => None,
+            Err(_) if !c.dir.exists => None,
             Err(e) => {
                 warnings.push(format!(
-                    "grant {}: {}: {e}",
-                    cfg.grants[gi].id,
-                    paths::display(&dir.path)
+                    "{}: {}: {e}",
+                    c.shares.describe(),
+                    paths::display(&c.dir.path)
                 ));
                 None
             }
         };
-        grants[gi].dirs.push(DirUsage {
-            path: dir.path.clone(),
-            root: dir.root,
+        let parts: Vec<Option<Usage>> = match &usage {
+            Some(u) => {
+                let (parts, rest) = divide(u, &c.shares);
+                left_over[c.dir.root].add(&rest);
+                parts.into_iter().map(Some).collect()
+            }
+            None => vec![None; c.shares.parts().len()],
+        };
+        for ((id, share), part) in c.shares.parts().iter().zip(parts) {
+            let g = &mut grants[index[id.as_str()]];
+            if let Some(p) = &part {
+                g.total.add(p);
+            }
+            g.dirs.push(DirUsage {
+                path: c.dir.path.clone(),
+                root: c.dir.root,
+                share: *share,
+                usage: part,
+            });
+        }
+        dirs.push(ClaimUsage {
+            path: c.dir.path.clone(),
+            root: c.dir.root,
+            shares: c.shares.clone(),
             usage,
         });
     }
@@ -128,26 +195,26 @@ pub fn measure(cfg: &Config, backends: &[Box<dyn Backend>]) -> Measurement {
     let mut roots = Vec::new();
     for (ri, root) in cfg.roots.iter().enumerate() {
         let backend = backends[ri].as_ref();
-        let claimed: Vec<&Path> = cfg
-            .grants
+        let claimed: Vec<&Path> = claims
             .iter()
-            .flat_map(|g| &g.dirs)
-            .filter(|d| d.root == ri && d.exists)
-            .map(|d| d.path.as_path())
+            .filter(|c| c.dir.root == ri && c.dir.exists)
+            .map(|c| c.dir.path.as_path())
             .collect();
-        let unassigned = unassigned_usage(root, &claimed, backend).unwrap_or_else(|e| {
+        let outside = unassigned_usage(root, &claimed, backend).unwrap_or_else(|e| {
             warnings.push(format!(
                 "{}: could not measure unassigned usage: {e}",
                 paths::display(root)
             ));
             Usage::default()
         });
-        let mut total = unassigned;
-        for dir in grants.iter().flat_map(|g| &g.dirs).filter(|d| d.root == ri) {
+        let mut total = outside;
+        for dir in dirs.iter().filter(|d| d.root == ri) {
             if let Some(u) = &dir.usage {
                 total.add(u);
             }
         }
+        let mut unassigned = outside;
+        unassigned.add(&left_over[ri]);
         let quota = backend.quota(root).unwrap_or_else(|e| {
             warnings.push(format!(
                 "{}: could not read quota: {e}",
@@ -160,6 +227,7 @@ pub fn measure(cfg: &Config, backends: &[Box<dyn Backend>]) -> Measurement {
             backend: backend.kind(),
             total,
             unassigned,
+            outside,
             quota,
         });
     }
@@ -168,6 +236,7 @@ pub fn measure(cfg: &Config, backends: &[Box<dyn Backend>]) -> Measurement {
         taken_at,
         roots,
         grants,
+        dirs,
         warnings,
     }
 }
@@ -314,6 +383,46 @@ mod tests {
         assert_eq!(m.roots[0].unassigned.bytes, 5_000 + 1 + 10_000);
         assert_eq!(m.roots[0].unassigned.files, 52);
         assert_eq!(m.roots[0].total.bytes, 7_000 + 17_000 + 15_001);
+    }
+
+    #[test]
+    fn divides_shared_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        write(&root.join("shared/a"), 1000);
+        write(&root.join("partly/b"), 100);
+        write(&root.join("loose"), 1);
+        let text = format!(
+            r#"
+            general.roots = ["{r}"]
+            [[grant]]
+            id = "A"
+            dirs = ["{r}/shared@25%", "{r}/partly@0.4"]
+            [[grant]]
+            id = "B"
+            dirs = ["{r}/shared"]
+            "#,
+            r = root.display()
+        );
+        let cfg = Config::parse(&text, Path::new("t.toml")).unwrap();
+        let backends: Vec<Box<dyn Backend>> = vec![Box::new(PosixBackend)];
+        let m = measure(&cfg, &backends);
+
+        assert_eq!(m.grants[0].total.bytes, 250 + 40);
+        assert_eq!(m.grants[1].total.bytes, 750);
+        assert_eq!(m.grants[0].dirs[0].share, 0.25);
+        assert_eq!(m.grants[0].dirs[0].usage.unwrap().bytes, 250);
+        // Measured once, not once per grant.
+        assert_eq!(m.dirs.len(), 2);
+        assert_eq!(m.dirs[0].usage.unwrap().bytes, 1000);
+        assert_eq!(m.roots[0].total.bytes, 1101);
+        // Unassigned: the loose file, plus the 60% of `partly` no grant takes.
+        assert_eq!(m.roots[0].outside.bytes, 1);
+        assert_eq!(m.roots[0].unassigned.bytes, 1 + 60);
+        assert_eq!(
+            m.grants.iter().map(|g| g.total.bytes).sum::<u64>() + m.roots[0].unassigned.bytes,
+            m.roots[0].total.bytes
+        );
     }
 
     #[test]

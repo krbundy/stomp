@@ -32,6 +32,7 @@ pub struct Candidate {
     pub policy: String,
     #[serde(skip)]
     pub action: PolicyAction,
+    /// The grant, or how a shared directory is divided (`A@0.25+B@0.75`).
     pub grant: Option<String>,
     pub destination: String,
     /// What would be archived: the directory minus excluded directories in it.
@@ -69,9 +70,22 @@ fn is_hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
 }
 
-/// Days since a grant ended, if it has.
+/// When the grants `path` belongs to ended: the last of their end dates, if
+/// every one of them has one. A directory several grants share hasn't ended
+/// until all of them have.
+fn grants_end(cfg: &Config, path: &Path) -> Option<Date> {
+    let shares = cfg.shares_for(path);
+    let mut last: Option<Date> = None;
+    for id in shares.ids() {
+        let end = cfg.grant(id)?.end?;
+        last = Some(last.map_or(end, |l| l.max(end)));
+    }
+    last
+}
+
+/// Days since the grants `path` belongs to ended, if they have.
 fn days_since_end(cfg: &Config, path: &Path, today: Date) -> Option<i64> {
-    let end = cfg.grant_for(path)?.end?;
+    let end = grants_end(cfg, path)?;
     let days = i64::from((today - end).get_days());
     (days > 0).then_some(days)
 }
@@ -97,8 +111,9 @@ fn matches_place(
 ) -> bool {
     if !c.grants.is_empty()
         && !cfg
-            .grant_for(path)
-            .is_some_and(|g| c.grants.contains(&g.id))
+            .shares_for(path)
+            .ids()
+            .any(|id| c.grants.iter().any(|g| g == id))
     {
         return false;
     }
@@ -131,15 +146,18 @@ fn matches_contents(c: &Conditions, bytes: u64, files: u64, newest: Option<i64>,
 fn reason(inputs: &Inputs, policy: &Policy, c: &Candidate) -> String {
     let cond = &policy.conditions;
     let mut parts = Vec::new();
+    let shares = inputs.cfg.shares_for(&c.path);
     if cond.grant_ended_for.is_some()
-        && let Some(g) = inputs.cfg.grant_for(&c.path)
-        && let Some(end) = g.end
+        && let Some(end) = grants_end(inputs.cfg, &c.path)
     {
-        parts.push(format!("grant {} ended {end}", g.id));
-    } else if !cond.grants.is_empty()
-        && let Some(g) = &c.grant
-    {
-        parts.push(format!("grant {g}"));
+        let ids: Vec<&str> = shares.ids().collect();
+        if ids.len() == 1 {
+            parts.push(format!("grant {} ended {end}", ids[0]));
+        } else {
+            parts.push(format!("grants {} ended by {end}", ids.join(" and ")));
+        }
+    } else if !cond.grants.is_empty() && !shares.is_empty() {
+        parts.push(shares.describe());
     }
     if cond.unchanged_for.is_some()
         && let Some(t) = c.newest
@@ -214,7 +232,7 @@ pub fn evaluate(inputs: &Inputs, rows: &[DirRow]) -> Vec<Candidate> {
         let Some(root) = cfg.roots.iter().find(|root| path.starts_with(root)) else {
             return false;
         };
-        cfg.grant_for(path).is_some()
+        !cfg.shares_for(path).is_empty()
             && !path
                 .strip_prefix(root)
                 .unwrap_or(path)
@@ -246,7 +264,7 @@ pub fn evaluate(inputs: &Inputs, rows: &[DirRow]) -> Vec<Candidate> {
                 path: r.path.clone(),
                 policy: policy.name.clone(),
                 action: policy.action,
-                grant: cfg.grant_for(&r.path).map(|g| g.id.clone()),
+                grant: cfg.shares_for(&r.path).label(),
                 destination: policy.destination.clone(),
                 bytes,
                 files,

@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::fs::{Quota, Usage};
 use crate::scan::ExcludeKind;
 use crate::scan::rules::Rules;
+use crate::shares::Shares;
 use crate::units::{format_bytes, format_count};
 use crate::{compute, paths};
 
@@ -52,7 +53,8 @@ pub struct Entry {
     pub kind: Kind,
     /// `None` for a directory until it has been measured.
     pub usage: Option<Usage>,
-    pub grant: Option<String>,
+    /// The grants it belongs to, with their shares; empty when unassigned.
+    pub shares: Shares,
     pub marks: Vec<Mark>,
     pub proposal: Option<i64>,
 }
@@ -123,10 +125,18 @@ pub enum Popup {
     },
     Grants {
         path: PathBuf,
-        /// (label, grant to add to, or None to remove from the current one)
-        options: Vec<(String, Option<String>)>,
+        options: Vec<(String, GrantChoice)>,
         selected: usize,
     },
+}
+
+/// What choosing a line of the grant picker does to the selected directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantChoice {
+    /// Add it to this grant's `dirs`; if other grants list it, they share it.
+    Add(String),
+    /// Remove it from this grant's `dirs`.
+    Remove(String),
 }
 
 /// One line of the compute panel: a grant's jobs over the last 30 days.
@@ -334,7 +344,7 @@ impl App {
             path: path.to_path_buf(),
             kind,
             usage: None,
-            grant: self.cfg.grant_for(path).map(|g| g.id.clone()),
+            shares: self.cfg.shares_for(path),
             marks,
             proposal: self.proposals.get(path).copied(),
         }
@@ -609,23 +619,31 @@ impl App {
             return;
         };
         let mut options = Vec::new();
-        let listed = self
+        let listed: Vec<&crate::config::Grant> = self
             .cfg
             .grants
             .iter()
-            .find(|g| g.dirs.iter().any(|d| d.path == e.path));
-        if let Some(g) = listed {
-            options.push((format!("Remove from grant {}", g.id), None));
+            .filter(|g| g.dirs.iter().any(|d| d.path == e.path))
+            .collect();
+        for g in &listed {
+            options.push((
+                format!("Remove from grant {}", g.id),
+                GrantChoice::Remove(g.id.clone()),
+            ));
         }
         for g in &self.cfg.grants {
-            if listed.is_some_and(|l| l.id == g.id) {
+            if listed.iter().any(|l| l.id == g.id) {
                 continue;
             }
-            let label = match &g.title {
-                Some(t) => format!("{}  {t}", g.id),
-                None => g.id.clone(),
+            let mut label = if listed.is_empty() {
+                g.id.clone()
+            } else {
+                format!("Share with {}", g.id)
             };
-            options.push((label, Some(g.id.clone())));
+            if let Some(t) = &g.title {
+                label += &format!("  {t}");
+            }
+            options.push((label, GrantChoice::Add(g.id.clone())));
         }
         if options.is_empty() {
             self.message(
@@ -641,16 +659,18 @@ impl App {
         });
     }
 
-    /// Adds `path` to `grant`, or removes it from its grant with `None`,
-    /// by editing the config file.
-    pub fn set_grant(&mut self, path: &Path, grant: Option<&str>) -> Result<String> {
+    /// Adds `path` to a grant, or removes it from one, by editing the config
+    /// file. A directory added to a second grant is shared between them.
+    pub fn set_grant(&mut self, path: &Path, choice: &GrantChoice) -> Result<String> {
         let text = std::fs::read_to_string(&self.config_path)?;
         let shown = paths::display(path);
-        let (new_text, done) = match grant {
-            Some(id) => {
-                if let Some(g) = self.cfg.grant_for(path)
-                    && g.id == id
-                {
+        let (new_text, done) = match choice {
+            GrantChoice::Add(id) => {
+                let listed = self
+                    .cfg
+                    .grant(id)
+                    .is_some_and(|g| g.dirs.iter().any(|d| d.path == path));
+                if self.cfg.shares_for(path).contains(id) && !listed {
                     bail!("{shown} already counts toward grant {id} through a directory above it");
                 }
                 (
@@ -658,17 +678,23 @@ impl App {
                     format!("Added {shown} to grant {id}"),
                 )
             }
-            None => {
-                let (t, id) = edit::unassign(&text, path)?;
-                (t, format!("Removed {shown} from grant {id}"))
-            }
+            GrantChoice::Remove(id) => (
+                edit::unassign(&text, path, id)?,
+                format!("Removed {shown} from grant {id}"),
+            ),
         };
         let (cfg, backup) = edit::save(&self.config_path, &new_text)?;
         self.rules = Rules::new(&cfg, &self.data_dir)?;
         self.cfg = cfg;
         self.load();
+        let shares = self.cfg.shares_for(path);
+        let divided = if shares.is_empty() || shares.is_whole() {
+            String::new()
+        } else {
+            format!("; it's divided {}", shares.display())
+        };
         Ok(format!(
-            "{done} (the previous config is {}).",
+            "{done}{divided} (the previous config is {}).",
             paths::display(&backup)
         ))
     }
@@ -678,18 +704,30 @@ impl App {
             return;
         };
         let mut lines = vec![format!("Path      {}", paths::display(&e.path))];
-        match e.grant.as_deref().and_then(|id| self.cfg.grant(id)) {
-            Some(g) => {
-                let mut text = format!("Grant     {}", g.id);
+        if e.shares.is_empty() {
+            lines.push("Grant     none (unassigned)".into());
+        }
+        for (i, (id, share)) in e.shares.parts().iter().enumerate() {
+            let mut text = format!("{}{id}", if i == 0 { "Grant     " } else { "          " });
+            if !e.shares.is_whole() {
+                text += &format!(" {}", crate::shares::percent(*share));
+            }
+            if let Some(g) = self.cfg.grant(id) {
                 if let Some(t) = &g.title {
                     text += &format!(" — {t}");
                 }
                 if let Some(end) = g.end {
                     text += &format!(" (ends {end})");
                 }
-                lines.push(text);
             }
-            None => lines.push("Grant     none (unassigned)".into()),
+            lines.push(text);
+        }
+        let rest = e.shares.unassigned();
+        if !e.shares.is_empty() && rest > 0.0 {
+            lines.push(format!(
+                "          (unassigned) {}",
+                crate::shares::percent(rest)
+            ));
         }
         if let Some(u) = e.usage {
             lines.push(if e.kind == Kind::Dir {
@@ -860,8 +898,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1).min(options.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
             KeyCode::Enter => {
-                let grant = options[selected].1.clone();
-                match self.set_grant(&path, grant.as_deref()) {
+                let choice = options[selected].1.clone();
+                match self.set_grant(&path, &choice) {
                     Ok(text) => self.status = Some(text),
                     Err(e) => self.message("Grant", format!("{e:#}")),
                 }
@@ -878,11 +916,11 @@ impl App {
         None
     }
 
-    /// The grant of the current location, if any.
-    pub fn here_grant(&self) -> Option<&crate::config::Grant> {
+    /// The grants of the current location, with their shares.
+    pub fn here_shares(&self) -> Shares {
         match &self.location {
-            Location::Dir(d) => self.cfg.grant_for(d),
-            Location::Roots => None,
+            Location::Dir(d) => self.cfg.shares_for(d),
+            Location::Roots => Shares::default(),
         }
     }
 }
@@ -912,16 +950,17 @@ fn load_compute(cfg: &Config, data_dir: &Path) -> Result<ComputePanel> {
     let attributor = compute::Attributor::new(cfg, catalog.tags()?);
     let mut by_grant: HashMap<String, ComputeRow> = HashMap::new();
     for job in &jobs {
-        let grant = attributor.attribute(job).0;
-        let row = by_grant.entry(grant.clone()).or_insert(ComputeRow {
-            grant,
-            jobs: 0,
-            cpu_hours: 0.0,
-            gpu_hours: 0.0,
-        });
-        row.jobs += 1;
-        row.cpu_hours += job.cpu_hours();
-        row.gpu_hours += job.gpu_hours();
+        for (grant, share) in attributor.attribute(job).0.parts() {
+            let row = by_grant.entry(grant.clone()).or_insert(ComputeRow {
+                grant: grant.clone(),
+                jobs: 0,
+                cpu_hours: 0.0,
+                gpu_hours: 0.0,
+            });
+            row.jobs += 1;
+            row.cpu_hours += job.cpu_hours() * share;
+            row.gpu_hours += job.gpu_hours() * share;
+        }
     }
     let mut rows: Vec<ComputeRow> = by_grant.into_values().collect();
     rows.sort_by(|a, b| b.cpu_hours.total_cmp(&a.cpu_hours));

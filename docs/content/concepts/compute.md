@@ -92,6 +92,17 @@ Failed and cancelled jobs used their allocation too, so they're counted; the
 NOT COMPLETED column shows how many there were. Set `rate_per_cpu_hour` and
 `rate_per_gpu_hour` in `[general]` to see an estimated cost.
 
+## Jobs in shared directories
+
+A job that ran in a [shared directory](@/concepts/grants-and-roots.md#shared-directories)
+is divided like the directory: if `~/carbon_mapping` is 25% `NSF-2231` and 75%
+`USDA-1180`, each of its jobs gives a quarter of its CPU and GPU hours to
+`NSF-2231` and three quarters to `USDA-1180`. In `stomp report compute` the
+job is counted in both grants' JOBS, each with its share of the hours, and
+ATTRIBUTED BY says how many were split, such as `workdir 12 (3 split)`. The
+TOTAL row counts each job once. `stomp jobs list` shows the split in the
+GRANT column. A job you tag with `stomp jobs log` goes to that grant whole.
+
 ## Moving directories between grants
 
 Attribution by working directory is computed from the current config each

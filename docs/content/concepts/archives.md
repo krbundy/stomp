@@ -89,7 +89,9 @@ All of these are listed, with the reason, in the manifest and in
 
 - A root itself.
 - A directory that contains another grant's directories. Archive each grant's
-  directories separately, so each archive belongs to one grant.
+  directories separately, so each archive belongs to its own grant (or, for a
+  [shared directory](@/concepts/grants-and-roots.md#shared-directories), to the
+  grants sharing it).
 - An environment, a cache, or a directory matching `scan.exclude`.
 - A directory holding stomp's own data, or anything inside a `.stomp-archive`.
 - A directory that's already archived (continue an unfinished one with

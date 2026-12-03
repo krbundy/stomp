@@ -1,9 +1,14 @@
 # stomp: Design Specification
 
-**Status:** Draft v0.9 (2026-11-18). Milestones M1 through M5 and M7 are implemented; M6 (cold storage) is deferred.
+**Status:** Draft v0.10 (2026-12-03). Milestones M1 through M5 and M7 are implemented; M6 (cold storage) is deferred.
 **Scope:** Behavior and architecture for the first releases. Open questions are listed in §24.
 
-**Changes since v0.8** (fixes found while writing the user documentation):
+**Changes since v0.9** (shared directories, D40):
+- **Grants can share a directory.** Grants that list the same directory divide it: `"~/lab@0.25"` (or `@25%`) gives a grant that share, grants without one split the rest evenly, and what no grant takes is unassigned. Nesting across grants is still an error (§5, §7.3).
+- **Everything in a shared directory is divided the same way:** usage and file counts (§8.1), history and TB-months (§8.2), scan profiles and file types (§9.3), and the hours of jobs run in it (§15.1). Archives of a shared directory record the division and are named `shared-…` (§12.2).
+- **Policies:** a shared directory's grants have ended when all of them have; `match.grant` matches any of them (§16.1). The TUI's `g` can share a directory with another grant (§19.1).
+
+**Changes in v0.9** (fixes found while writing the user documentation):
 - **Archives stay recoverable:** a remote copy kept after a restore keeps its records (D37), `stomp archives delete` removes it, and restoring all of an unfinished archive undoes it (D38). Remote deletions remove the manifest first and abort unfinished S3 uploads (D39). `restore --dry-run` shows the plan (§12.6, §13.5).
 - **Where things are:** prompts, `archives` (a WHERE column), `archives show` and the note say where chunks went.
 - **Reports:** the grant report covers the whole grant by default; history gives TB-months in every format and marks gaps as estimated; numbers in CSV and JSON are rounded (§8.2, §18).
@@ -128,7 +133,7 @@ Constraints:
 
 - **Root:** a top-level directory stomp manages, such as `~` or a project space. A user can have several. Roots may not be nested inside each other.
 - **Grant:** a funding source with metadata (ID, title, PI, start and end dates) and one or more grant directories. The grant is the central unit everything is reported against.
-- **Grant directory:** a directory whose entire subtree is attributed to one grant. A grant may have several directories; a directory belongs to at most one grant.
+- **Grant directory:** a directory whose entire subtree is attributed to a grant. A grant may have several directories. Several grants may list the same directory and **share** it, each taking a fraction (its **share**); one grant's directory can't be inside another's.
 - **Unassigned:** storage or compute that can't be attributed to any grant.
 - **Excluded directory:** a directory that is counted in usage but never scanned in detail or archived. There are four kinds:
   - *environment:* container sandboxes, conda environments, Python venvs
@@ -267,7 +272,11 @@ dirs  = ["~/project_alpha"]
 id    = "GRANT-B"
 title = "Example grant B"
 end   = 2025-12-31
-dirs  = ["~/project_beta", "~/project_beta_runs"]   # one grant, two directories
+dirs  = ["~/project_beta", "~/project_beta_runs", "~/shared_lab@0.25"]   # a quarter of ~/shared_lab
+
+[[grant]]
+id    = "GRANT-C"
+dirs  = ["~/shared_lab"]             # the other three quarters: no share given, so it takes the rest
 
 [[policy]]
 name        = "archive-ended-grants"
@@ -288,8 +297,10 @@ destination = "local"
 - Expand `~` and `$USER`, then canonicalize all paths.
 - Roots may not be nested inside other roots.
 - Every grant directory must be inside a root.
-- A directory claimed by two grants is an **error**. So is one grant's directory nested inside another grant's directory.
-- One grant directory nested inside another directory of the same grant is a **warning**, because it is redundant.
+- A `dirs` entry is a path, a path with a share (`"~/lab@0.25"` or `"~/lab@25%"`: more than 0, at most 1), or a table (`{ path = "~/runs@2024", share = 0.25 }`) for names that end in `@` and a number. A number after `@` outside that range is an **error** pointing to the table form.
+- Grants that list the same directory **share** it. Written shares are kept; grants without one split what's left evenly. Shares adding up to more than 1, or leaving nothing for a grant without one, are **errors**. If every grant gives a share and they add up to less than 1, the rest is unassigned.
+- One grant's directory nested inside another grant's directory is an **error**.
+- One grant directory nested inside another directory of the same grant, or listed twice, is a **warning**, because it is redundant; with different shares it's an **error**.
 - A grant directory that doesn't exist is a **warning**: it may have been archived or renamed.
 - Destination names must be unique, and `local` is reserved. Every destination named in `default_destination` or in a policy must exist.
 
@@ -312,23 +323,24 @@ For each root `R`:
 
 ```
 total(R)       = rbytes(R)
-usage(d)       = rbytes(d)                for each grant directory d in R
-grant(g)       = Σ usage(d)               over g.dirs
-unassigned(R)  = total(R) − Σ usage(d)    over the grant directories in R
+usage(d)       = rbytes(d)                      for each grant directory d in R, once
+grant(g)       = Σ share(g, d) × usage(d)       over g.dirs
+unassigned(R)  = total(R) − Σ usage(d)          over the grant directories in R
+               + Σ (1 − Σ_g share(g, d)) × usage(d)
 ```
 
-The same calculation is done for file counts (`rfiles`).
+The same calculation is done for file counts (`rfiles`). A shared directory is measured once. Its parts are rounded so they add up exactly (largest remainders get the odd bytes), so grants plus unassigned always equal the total.
 
-The validation rules in §7.3 ensure grant directories never overlap, so this subtraction is exact. Excluded directories found by the last scan are measured with `rbytes` too. Reports show them as "of which" lines inside their grant (or inside unassigned), not as separate grants.
+The validation rules in §7.3 ensure that grant directories are either the same directory or don't overlap at all, so this subtraction is exact. Excluded directories found by the last scan are measured with `rbytes` too. Reports show them as "of which" lines inside their grant (or inside unassigned), not as separate grants.
 
 On a POSIX backend the same calculation uses totals from walking the tree.
 
 ### 8.2 Samples and history
 
-- Every `stomp usage` run records a usage sample for each root and grant directory. The scheduled task (§14.4) also records one.
+- Every `stomp usage` run records a usage sample for each root and grant directory. The scheduled task (§14.4) also records one. A shared directory is recorded once, whole; its `grant_id` records how it was divided (`GRANT-B@0.25+GRANT-C@0.75`), and the root's `unassigned` sample holds only what's outside grant directories, so reports can divide each directory by the current config.
 - **TB-months:** usage is added up over time between samples, in decimal terabytes (10¹² bytes) for an average month, which is how storage is usually billed; reports say so. If measurements are more than two days (`2 × schedule interval`) apart anywhere in the period, the numbers are marked *estimated*. `stomp report history` gives them in every format: JSON as `{measurements, tb_months}`, and `--tb-months` alone (CSV included) for spreadsheets.
 - If `rate_per_tb_month` is set, reports also show an estimated cost.
-- **Remapping a directory re-attributes its history.** Samples are stored per path and assigned to grants using the *current* config, so moving a directory to a different grant moves its whole history. The same applies to compute jobs attributed by working directory (§15.2). Mappings with effective dates are a possible later addition (§25).
+- **Remapping a directory re-attributes its history.** Samples are stored per path and assigned to grants using the *current* config, so moving a directory to a different grant moves its whole history, and changing a shared directory's shares re-divides it. A directory no longer in the config is divided as recorded. The same applies to compute jobs attributed by working directory (§15.2). Mappings with effective dates are a possible later addition (§25).
 
 ### 8.3 Remote holdings
 
@@ -400,6 +412,8 @@ For each grant and each root, recorded only by full scans that ran without inter
 
 - file extensions, by bytes and file count
 - the 100 largest files
+
+A shared directory's extensions are divided among its grants by their shares at the time of the scan; its largest files are listed whole for each of them, since they're individual files. `report grant` likewise counts the grant's share of a shared directory's age and size histograms.
 
 Incremental scans don't walk unchanged subtrees, and a resumed scan has lost the statistics gathered before the interruption, so neither could produce complete lists. Reports use the newest scan that has them, and say which scan that was.
 
@@ -523,7 +537,7 @@ The `STOMP_ARCHIVED.txt` note explains in plain language what happened: when, by
   sha256sum -c SHA256SUMS && for c in chunk-*.tar.zst; do zstd -dc "$c" | tar -x; done
   ```
 
-**Archive IDs** look like `<grant>-<yyyymmdd>-<6 hex characters>`, for example `GRANT-B-20261116-a3f9c2`.
+**Archive IDs** look like `<grant>-<yyyymmdd>-<6 hex characters>`, for example `GRANT-B-20261116-a3f9c2`. A directory several grants share is `shared-…`, and its archive's grant field records the division (`GRANT-B@0.25+GRANT-C@0.75`). Remote holdings, `report grant` and `report lifecycle` divide such archives by it, and its tasks' hours are divided the same way.
 
 The layout is the same everywhere: in `.stomp-archive/` for local archives, and at every destination.
 
@@ -884,7 +898,7 @@ Goal: report each grant's compute use next to its storage use. The center doesn'
 These sources are used in order of precedence:
 
 1. **Explicit log:** `stomp jobs log <GRANT>`, run inside the job script or afterwards with `--job`.
-2. **Working directory** (`compute.infer_from_workdir`, on by default): if the job's working directory, as recorded by `sacct`, is inside a grant directory, the job belongs to that grant.
+2. **Working directory** (`compute.infer_from_workdir`, on by default): if the job's working directory, as recorded by `sacct`, is inside a grant directory, the job belongs to that grant. In a shared directory the job's hours are divided by the same shares, and any part no grant takes is unassigned. Reports count the job in each grant's job count, with that grant's share of its hours, and say how many jobs were split; totals count each job once.
 3. **Otherwise the job is unassigned.**
 
 Reports show which source attributed each job. Moving a directory to a different grant re-attributes the jobs inferred from it (§8.2); explicit logs never change.
@@ -986,7 +1000,7 @@ TOTAL           516      21,426        624
 - **"Unchanged" uses both times (D30).** `unchanged_for` requires both the newest modification time (mtime) and the newest change time (ctime) to be older than the period.
   - Copying, `rsync -a` and restoring keep old mtimes but set new ctimes, so data that has just arrived isn't proposed straight away.
   - This is stricter than `stomp report stale`, which uses mtime alone.
-- **Grant end dates.** `grant_ended_for` compares the grant's `end` date in the config with today.
+- **Grant end dates.** `grant_ended_for` compares the grant's `end` date in the config with today. A shared directory's grants have ended when all of them have, so its last end date counts; `match.grant` matches a shared directory if any of its grants is listed.
 
 **Proposals.**
 
@@ -1116,7 +1130,7 @@ The one exception is `stomp jobs log`, which always exits 0 unless `--strict` is
 - **Moving:** arrows or `h`/`j`/`k`/`l`, `Enter`, `Backspace`, `PgUp`/`PgDn`/`Home`/`End`.
 - **Info (`i`):** grant, size, marks, proposal and archive location. It also shows the directory's size in up to 8 past scans and, for roots and grant directories, the last 10 days of usage samples.
 - **Compute (`c`):** a panel of jobs, CPU-hours and GPU-hours per grant over the last 30 days. The current grant is highlighted, and the panel says when accounting was last imported.
-- **Grant (`g`) (D35):** pick a grant to add the directory to, or remove it if it's listed as a grant directory.
+- **Grant (`g`) (D35):** pick a grant to add the directory to, or remove it from a grant that lists it. A directory some grant already lists is offered to the others as "Share with …", which adds it to their `dirs` too, so they share it.
   - **The edit keeps the file's comments and layout** (`toml_edit`).
   - **It's checked first.** The result is loaded as a config, so overlaps and nesting are refused with the validator's own message.
   - **The previous file is saved** as `config.toml.bak`, and the TUI carries on with the new config.
@@ -1222,7 +1236,7 @@ Start as a single crate whose modules have clear boundaries. Split it into a wor
 | ID | Decision | Rationale |
 |----|----------|-----------|
 | D1 | Runs only as the user, with no background service | Not an admin tool; colleagues must be able to adopt it alone |
-| D2 | Grants are mapped by **directory**, and directories never overlap | Matches how the data is actually organized; on Ceph it makes attribution exact and instant |
+| D2 | Grants are mapped by **directory**, and directories never overlap (several grants may share the very same directory, D40) | Matches how the data is actually organized; on Ceph it makes attribution exact and instant |
 | D3 | Ceph backend that reads directory totals, with a POSIX fallback | Instant usage and incremental scans on the target cluster, while still working elsewhere |
 | D4 | The catalog stores per-directory totals, not per-file rows (per-file tracking is opt-in) | Keeps the catalog inside the user's quota with tens of millions of files |
 | D5 | SQLite with a single writer, plus an inbox for task results and job logs | Safe on a network filesystem; tasks, job scripts and the CLI never conflict |
@@ -1260,6 +1274,7 @@ Start as a single crate whose modules have clear boundaries. Split it into a wor
 | D37 | A remote copy kept after a restore keeps its records in the data directory, the manifest only up to 64 MiB | The copy stays listable, checkable and restorable; huge manifests are fetched when needed instead of filling the user's quota |
 | D38 | Restoring all of an unfinished archive undoes it | The note's "to put everything back" advice must leave a directory that can be archived again, with nothing stranded at the destination |
 | D39 | Remote deletions remove the manifest first and abort unfinished multipart uploads | An interrupted deletion never looks like a complete archive, and abandoned uploads aren't stored (and billed) forever |
+| D40 | Grants can share a directory by fractions (`@0.25`), dividing its storage, scans and jobs alike; nesting across grants stays an error | Co-funded projects are common; one directory with fixed fractions keeps attribution exact, where nested claims would need a rule for which grant wins |
 
 ## 24. Open questions
 
@@ -1290,4 +1305,4 @@ Start as a single crate whose modules have clear boundaries. Split it into a wor
 - More transports: Globus, or `rclone`, which would add Google Drive, OneDrive and Box.
 - Attribution without stomp in job scripts: `#SBATCH --comment=stomp:GRANT-A`, read back through `sacct`. This works only if the site stores job comments (`AccountingStoreFlags=job_comment`).
 - A seekable zstd format, so a single file can be restored from S3 with a byte-range download instead of fetching the whole chunk.
-- Splitting one job across grants (`stomp jobs log GRANT-A=0.5 GRANT-B=0.5`). Deferred from Q6 until there's a real need.
+- Splitting an explicitly logged job across grants (`stomp jobs log GRANT-A=0.5 GRANT-B=0.5`). Jobs inferred from a shared directory are already split (D40); explicit splits are deferred from Q6 until there's a real need.

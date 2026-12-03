@@ -405,3 +405,47 @@ fn interrupted_scan_is_left_in_the_inbox_and_resumed() {
     assert!(summary.resumed);
     assert_eq!(summary.uuid, pending[0].meta.uuid);
 }
+
+#[test]
+fn divides_shared_directories_file_statistics() {
+    use super::hist::Count;
+    use super::walk::ScopeStats;
+    use std::cmp::Reverse;
+
+    let stats = FileStats::default();
+    {
+        let mut scopes = stats.scopes.lock().unwrap();
+        let mut shared = ScopeStats::default();
+        shared.extensions.insert(
+            "tif".into(),
+            Count {
+                files: 10,
+                bytes: 1000,
+            },
+        );
+        shared
+            .largest
+            .push(Reverse((900, PathBuf::from("/r/s/big.tif"), 0)));
+        scopes.insert(("grant", "A@0.25+B@0.75".into()), shared);
+        let mut own = ScopeStats::default();
+        own.extensions
+            .insert("tif".into(), Count { files: 1, bytes: 5 });
+        scopes.insert(("grant", "A".into()), own);
+    }
+    stats.divide_shared();
+    let scopes = stats.scopes.lock().unwrap();
+    assert!(!scopes.contains_key(&("grant", "A@0.25+B@0.75".to_string())));
+    let a = &scopes[&("grant", "A".to_string())];
+    let b = &scopes[&("grant", "B".to_string())];
+    assert_eq!(
+        (a.extensions["tif"].files, a.extensions["tif"].bytes),
+        (1 + 3, 5 + 250)
+    );
+    assert_eq!(
+        (b.extensions["tif"].files, b.extensions["tif"].bytes),
+        (7, 750)
+    );
+    // Largest files are individual files: each grant lists them whole.
+    assert_eq!(a.largest.peek().unwrap().0.0, 900);
+    assert_eq!(b.largest.peek().unwrap().0.0, 900);
+}
