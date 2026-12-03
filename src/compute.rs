@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use crate::catalog::{Catalog, JobTag};
 use crate::config::Config;
+use crate::shares::Shares;
 use crate::sys;
 
 pub const SACCT_FIELDS: &str = "JobID,JobName,State,Submit,Start,End,ElapsedRaw,CPUTimeRAW,AllocTRES,Partition,Account,WorkDir";
@@ -301,9 +302,12 @@ impl<'a> Attributor<'a> {
         }
     }
 
-    /// The grant label for a job and how it was decided. Tags naming a grant
-    /// that isn't in the config are labelled `<id> (unknown)`.
-    pub fn attribute(&self, job: &Job) -> (String, By) {
+    /// The grants a job belongs to, with each one's share of its hours, and
+    /// how that was decided. The shares always add up to 1: a job run in a
+    /// shared directory is divided like the directory (§15.1), and any part
+    /// no grant takes is [`UNASSIGNED`]. Tags naming a grant that isn't in the
+    /// config are labelled `<id> (unknown)`.
+    pub fn attribute(&self, job: &Job) -> (Shares, By) {
         if let Some(tag) = self
             .tags
             .get(&job.job_id)
@@ -314,27 +318,35 @@ impl<'a> Attributor<'a> {
             } else {
                 By::Log
             };
-            let known = tag.grant == STOMP || self.cfg.grant(&tag.grant).is_some();
-            let label = if known {
-                tag.grant.clone()
+            // stomp's tasks for a shared directory record how it's divided.
+            let shares = if tag.source == "task" {
+                Shares::from_label(&tag.grant)
             } else {
-                format!("{} (unknown)", tag.grant)
+                Shares::whole(&tag.grant)
             };
-            return (label, by);
+            let shares = shares.map_ids(|id| {
+                if id == STOMP || self.cfg.grant(&id).is_some() {
+                    id
+                } else {
+                    format!("{id} (unknown)")
+                }
+            });
+            return (shares.with_rest(UNASSIGNED), by);
         }
         if self.cfg.compute.infer_from_workdir
             && !job.workdir.is_empty()
-            && let Some(grant) = self.grant_for_workdir(&job.workdir)
+            && let Some(shares) = self.shares_for_workdir(&job.workdir)
         {
-            return (grant, By::Workdir);
+            return (shares.with_rest(UNASSIGNED), By::Workdir);
         }
-        (UNASSIGNED.to_string(), By::None)
+        (Shares::whole(UNASSIGNED), By::None)
     }
 
-    fn grant_for_workdir(&self, workdir: &str) -> Option<String> {
+    fn shares_for_workdir(&self, workdir: &str) -> Option<Shares> {
         let path = Path::new(workdir);
-        if let Some(g) = self.cfg.grant_for(path) {
-            return Some(g.id.clone());
+        let shares = self.cfg.shares_for(path);
+        if !shares.is_empty() {
+            return Some(shares);
         }
         // Grant directories are canonical; the job may have run under a symlinked path.
         let canonical = self
@@ -344,7 +356,8 @@ impl<'a> Attributor<'a> {
             .entry(workdir.to_string())
             .or_insert_with(|| std::fs::canonicalize(path).ok())
             .clone()?;
-        self.cfg.grant_for(&canonical).map(|g| g.id.clone())
+        let shares = self.cfg.shares_for(&canonical);
+        (!shares.is_empty()).then_some(shares)
     }
 }
 
@@ -488,11 +501,8 @@ mod tests {
         };
         let alpha = format!("{}/alpha/run", root.display());
         let check = |id: &str, workdir: &str, grant: &str, by: By| {
-            assert_eq!(
-                attributor.attribute(&job(id, workdir)),
-                (grant.to_string(), by),
-                "{id}"
-            );
+            let (shares, got) = attributor.attribute(&job(id, workdir));
+            assert_eq!((shares.display(), got), (grant.to_string(), by), "{id}");
         };
         check("1", &alpha, "B", By::Log); // the tag wins over the directory
         check("2", "/", "TYPO (unknown)", By::Log);
@@ -500,5 +510,60 @@ mod tests {
         check("50_7", "/", "B", By::Log);
         check("4", &alpha, "A", By::Workdir);
         check("5", "/elsewhere", UNASSIGNED, By::None);
+    }
+
+    #[test]
+    fn divides_jobs_in_shared_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for d in ["shared/run", "partly"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let text = format!(
+            r#"
+            general.roots = ["{r}"]
+            [[grant]]
+            id = "A"
+            dirs = ["{r}/shared@25%", "{r}/partly@0.4"]
+            [[grant]]
+            id = "B"
+            dirs = ["{r}/shared"]
+            "#,
+            r = root.display()
+        );
+        let cfg = Config::parse(&text, Path::new("t.toml")).unwrap();
+        let tag = JobTag {
+            job_id: "9".into(),
+            is_array: false,
+            grant: "A@0.5+B@0.5".into(),
+            source: "task".into(),
+            note: None,
+            logged_at: String::new(),
+            host: None,
+        };
+        let attributor = Attributor::new(&cfg, HashMap::from([("9".to_string(), tag)]));
+        let job = |id: &str, workdir: &Path| Job {
+            job_id: id.into(),
+            parent_id: id.into(),
+            name: String::new(),
+            state: "COMPLETED".into(),
+            submit_time: None,
+            start_time: None,
+            end_time: None,
+            elapsed_s: 0,
+            cpu_s: 0,
+            gpus: 0,
+            billing: None,
+            partition: String::new(),
+            account: String::new(),
+            workdir: workdir.display().to_string(),
+        };
+        let (shares, by) = attributor.attribute(&job("1", &root.join("shared/run")));
+        assert_eq!((shares.display(), by), ("A 25%, B 75%".into(), By::Workdir));
+        let (shares, _) = attributor.attribute(&job("2", &root.join("partly")));
+        assert_eq!(shares.display(), "A 40%, (unassigned) 60%");
+        // An archive task for a shared directory is divided like it.
+        let (shares, by) = attributor.attribute(&job("9", Path::new("/")));
+        assert_eq!((shares.display(), by), ("A 50%, B 50%".into(), By::Task));
     }
 }

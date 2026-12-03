@@ -14,6 +14,7 @@ use crate::compute::Attributor;
 use crate::config::Config;
 use crate::paths;
 use crate::scan::hist::{AGE_LABELS, Agg, Count, SIZE_LABELS, age_profile};
+use crate::shares::{Shares, percent};
 use crate::table::{Align, Document, Table};
 use crate::units::{format_bytes, format_count, format_hours};
 
@@ -61,8 +62,13 @@ struct Storage {
 #[derive(Serialize)]
 struct DirValue {
     path: String,
+    /// The grant's share of the directory: 1 unless it's shared (§7.3).
+    share: f64,
+    /// The grant's part of the directory.
     bytes: u64,
     files: u64,
+    /// The whole directory.
+    dir_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -163,14 +169,19 @@ pub fn grant(
                 .iter()
                 .filter_map(|d| {
                     let path = d.path.to_string_lossy();
-                    samples
+                    let s = samples
                         .iter()
-                        .find(|s| s.kind == "grant_dir" && s.path == path)
-                        .map(|s| DirValue {
-                            path: paths::display(&d.path),
-                            bytes: s.bytes,
-                            files: s.files,
-                        })
+                        .find(|s| s.kind == "grant_dir" && s.path == path)?;
+                    // Divided as `report history` divides it, so the numbers agree.
+                    let shares = cfg.shares_for(&d.path);
+                    let i = shares.ids().position(|g| g == id)?;
+                    Some(DirValue {
+                        path: paths::display(&d.path),
+                        share: d.share,
+                        bytes: shares.divide(s.bytes).0[i],
+                        files: shares.divide(s.files).0[i],
+                        dir_bytes: s.bytes,
+                    })
                 })
                 .collect();
             Some(Storage {
@@ -208,7 +219,7 @@ pub fn grant(
             let mut excluded = Vec::new();
             for d in &grant.dirs {
                 if let Some(row) = catalog.dir_row(info.id, &d.path)? {
-                    agg.merge(&row.agg);
+                    agg.merge(&row.agg.scaled(d.share));
                 }
                 if info.detail != "pruned" {
                     for row in catalog.dir_rows(info.id, Some(&d.path))? {
@@ -282,7 +293,7 @@ pub fn grant(
         Some(s) => catalog
             .archives()?
             .iter()
-            .filter(|a| a.grant.as_deref() == Some(id))
+            .filter(|a| belongs(a, id))
             .filter_map(|a| a.finished_at.as_deref()?.parse::<Timestamp>().ok())
             .filter(|t| *t > s.scanned_at)
             .count(),
@@ -297,7 +308,9 @@ pub fn grant(
         ..MonthCompute::default()
     };
     for job in catalog.jobs_in_range(Some(start), end)? {
-        if attributor.attribute(&job).0 != id {
+        // A job run in a shared directory counts with the grant's share of its hours.
+        let share = attributor.attribute(&job).0.share_of(id);
+        if share == 0.0 {
             continue;
         }
         let when = job.end_time.or(job.start_time).unwrap_or(now);
@@ -309,11 +322,11 @@ pub fn grant(
                 ..MonthCompute::default()
             });
         entry.jobs += 1;
-        entry.cpu_hours += job.cpu_hours();
-        entry.gpu_hours += job.gpu_hours();
+        entry.cpu_hours += job.cpu_hours() * share;
+        entry.gpu_hours += job.gpu_hours() * share;
         compute_total.jobs += 1;
-        compute_total.cpu_hours += job.cpu_hours();
-        compute_total.gpu_hours += job.gpu_hours();
+        compute_total.cpu_hours += job.cpu_hours() * share;
+        compute_total.gpu_hours += job.gpu_hours() * share;
     }
     let rates = &cfg.rates;
     let compute_cost = (rates.per_cpu_hour.is_some() || rates.per_gpu_hour.is_some()).then(|| {
@@ -342,7 +355,7 @@ pub fn grant(
         archives: catalog
             .archives()?
             .into_iter()
-            .filter(|a| a.grant.as_deref() == Some(id))
+            .filter(|a| belongs(a, id))
             .collect(),
         compute_by_month: compute.into_values().collect(),
         compute_total,
@@ -353,6 +366,13 @@ pub fn grant(
         _ => print!("{}", render(&report).render(format == Format::Md)),
     }
     Ok(())
+}
+
+/// Whether an archive is of one of the grant's directories, alone or shared.
+fn belongs(a: &crate::catalog::CatalogArchive, id: &str) -> bool {
+    a.grant
+        .as_deref()
+        .is_some_and(|g| Shares::from_label(g).contains(id))
 }
 
 fn share(part: u64, whole: u64) -> String {
@@ -391,27 +411,43 @@ fn render(r: &Report) -> Document {
     match &r.storage {
         Some(s) => {
             doc.text(format!("Measured {}.", local_time(s.measured_at)));
-            let mut t = Table::new(&[
+            let shared = s.dirs.iter().any(|d| d.share < 1.0);
+            let mut columns = vec![
                 ("DIRECTORY", Align::Left),
                 ("SIZE", Align::Right),
                 ("FILES", Align::Right),
-            ]);
+            ];
+            if shared {
+                columns.push(("SHARE", Align::Left));
+            }
+            let mut t = Table::new(&columns);
             for d in &s.dirs {
-                t.row(vec![
-                    d.path.clone(),
-                    format_bytes(d.bytes),
-                    format_count(d.files),
-                ]);
+                let mut cells = vec![d.path.clone(), format_bytes(d.bytes), format_count(d.files)];
+                if shared {
+                    cells.push(if d.share < 1.0 {
+                        format!("{} of {}", percent(d.share), format_bytes(d.dir_bytes))
+                    } else {
+                        String::new()
+                    });
+                }
+                t.row(cells);
             }
             if s.dirs.len() > 1 {
                 t.rule();
-                t.row(vec![
-                    "TOTAL".into(),
-                    format_bytes(s.bytes),
-                    format_count(s.files),
-                ]);
+                let mut cells = vec!["TOTAL".into(), format_bytes(s.bytes), format_count(s.files)];
+                if shared {
+                    cells.push(String::new());
+                }
+                t.row(cells);
             }
             doc.table(t);
+            if shared {
+                doc.text(
+                    "This grant shares some of its directories, and counts its share of them: in storage, \
+                     file counts, data age, file sizes and types, and the hours of jobs run in them. \
+                     Lists of directories and files show their full sizes.",
+                );
+            }
         }
         None => doc.text("No measurements yet; run `stomp usage`."),
     }

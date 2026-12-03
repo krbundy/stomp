@@ -143,7 +143,7 @@ and the caches `~/.cache`, `~/.apptainer/cache`, `~/.singularity/cache`,
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `infer_from_workdir` | `true` | Attribute a job to a grant when its working directory is inside that grant's directories. |
+| `infer_from_workdir` | `true` | Attribute a job to a grant when its working directory is inside that grant's directories. A job in a shared directory is divided like the directory. |
 | `history_start` | 90 days ago | How far back imports from `sacct` go, as a date like `2025-01-01`. Setting it earlier later on fills in the older jobs at the next import. |
 
 See [Compute attribution](@/concepts/compute.md).
@@ -159,17 +159,30 @@ One block per grant. Every file under a grant's directories counts toward it.
 | `pi` | no | The principal investigator. |
 | `start` | no | Start date, e.g. `2024-09-01`. |
 | `end` | no | End date. Used by `stomp report lifecycle` and the `grant_ended_for` policy condition. |
-| `dirs` | no | The grant's directories. A grant with no directories still collects compute jobs. |
+| `dirs` | no | The grant's directories, each optionally with the grant's share of it. A grant with no directories still collects compute jobs. |
+
+Each entry in `dirs` is one of:
+
+| Entry | Meaning |
+|-------|---------|
+| `"~/soil_carbon"` | The directory. If other grants list it too, they share it. |
+| `"~/carbon_mapping@0.25"` or `"~/carbon_mapping@25%"` | The grant takes this share of the directory: more than 0, at most 1 (100%). |
+| `{ path = "~/runs@2024" }` | The same as a plain path, for a name that ends in `@` and a number. Add `share = 0.25` for a share. |
 
 The rules for `dirs`:
 
 - **Each directory must be inside one of the roots.** A symlink is resolved
   first, so a link in your home pointing to project space only works if
   project space is a root too.
-- **A directory belongs to one grant.** Two grants claiming the same directory,
-  or one grant's directory inside another grant's, is an error.
+- **Grants listing the same directory share it.** Written shares are kept,
+  and grants without one split what's left evenly. Shares adding up to more
+  than 100%, or leaving nothing for a grant without a share, are errors. If
+  every grant gives a share and they add up to less than 100%, the rest is
+  unassigned. See [Shared directories](@/concepts/grants-and-roots.md#shared-directories).
+- **One grant's directory can't be inside another grant's.** That's an error.
 - **Within one grant**, a directory listed twice, or inside another of the
-  same grant's directories, is a warning; it's counted once.
+  same grant's directories, is a warning; it's counted once. With different
+  shares, it's an error.
 - **A directory that doesn't exist** is a warning, since it may have been
   renamed or moved. A path that exists but isn't a directory is an error.
 
@@ -250,9 +263,9 @@ Conditions in `match`. All of them must hold:
 
 | Condition | Matches a directory when |
 |-----------|--------------------------|
-| `grant` | it belongs to this grant, or one of a list: `grant = ["NSF-2231", "USDA-1180"]`. |
+| `grant` | it belongs to this grant, or one of a list: `grant = ["NSF-2231", "USDA-1180"]`. A shared directory matches if any of its grants is listed. |
 | `path` | its path matches this glob, e.g. `"~/scratch/*"`. `*` doesn't cross `/`, `**` does. Without `path`, only grant data is considered (see below). |
-| `grant_ended_for` | its grant's `end` date is at least this long ago, e.g. `"90d"`. |
+| `grant_ended_for` | its grant's `end` date is at least this long ago, e.g. `"90d"`. A shared directory matches once every grant sharing it has ended that long ago. |
 | `unchanged_for` | nothing in it was modified **or** changed (mtime and ctime) for at least this long, e.g. `"1y"`. |
 | `min_bytes` | it holds at least this much, e.g. `"10GiB"`. |
 | `min_files` | it holds at least this many files, e.g. `10000`. |

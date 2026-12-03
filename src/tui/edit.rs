@@ -6,14 +6,38 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use toml_edit::{Array, DocumentMut, Item, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 
 use crate::config::Config;
-use crate::paths;
+use crate::{paths, shares};
 
-/// Whether a `dirs` entry from the config names `path`.
-fn names(entry: &str, path: &Path) -> bool {
-    paths::expand(entry).is_ok_and(|p| paths::resolve(&p).0 == path)
+/// Whether a `dirs` entry from the config names `path`: a string, maybe with
+/// a share (`"~/data@0.25"`), or a table (`{ path = "~/data" }`).
+fn names(entry: &Value, path: &Path) -> bool {
+    let text = match entry {
+        Value::String(s) => match shares::parse_entry(s.value()) {
+            Ok((p, _)) => p,
+            Err(_) => return false,
+        },
+        Value::InlineTable(t) => match t.get("path").and_then(Value::as_str) {
+            Some(p) => p,
+            None => return false,
+        },
+        _ => return false,
+    };
+    paths::expand(text).is_ok_and(|p| paths::resolve(&p).0 == path)
+}
+
+/// A new `dirs` entry for a directory, written the way stomp shows paths. A
+/// path that would be read as having a share is written as a table.
+fn entry_value(shown: &str) -> Value {
+    if shares::needs_table(shown) {
+        let mut t = InlineTable::new();
+        t.insert("path", shown.into());
+        Value::InlineTable(t)
+    } else {
+        shown.into()
+    }
 }
 
 fn parse(text: &str) -> Result<DocumentMut> {
@@ -21,7 +45,8 @@ fn parse(text: &str) -> Result<DocumentMut> {
         .context("the config file isn't valid TOML")
 }
 
-/// Adds `entry` (as written in the file, e.g. `~/runs`) to the grant's `dirs`.
+/// Adds `entry` (a path as stomp shows it, e.g. `~/runs`) to the grant's
+/// `dirs`. If other grants list it too, they share it.
 pub fn assign(text: &str, grant: &str, entry: &str) -> Result<String> {
     let mut doc = parse(text)?;
     let Some(grants) = doc.get_mut("grant").and_then(Item::as_array_of_tables_mut) else {
@@ -36,53 +61,46 @@ pub fn assign(text: &str, grant: &str, entry: &str) -> Result<String> {
     match table.get_mut("dirs") {
         None => {
             let mut dirs = Array::new();
-            dirs.push(entry);
+            dirs.push(entry_value(entry));
             table.insert("dirs", Item::Value(Value::Array(dirs)));
         }
         Some(item) => {
             let Some(dirs) = item.as_array_mut() else {
                 bail!("grant {grant}: dirs isn't a list");
             };
-            if dirs.iter().any(|v| v.as_str() == Some(entry)) {
+            let target = paths::expand(entry).map(|p| paths::resolve(&p).0);
+            if dirs
+                .iter()
+                .any(|v| v.as_str() == Some(entry) || target.as_ref().is_ok_and(|t| names(v, t)))
+            {
                 bail!("{entry} is already one of grant {grant}'s directories");
             }
-            dirs.push(entry);
+            dirs.push(entry_value(entry));
         }
     }
     Ok(doc.to_string())
 }
 
-/// Removes the `dirs` entry naming `path` from whichever grant lists it.
-/// Returns the new text and the grant.
-pub fn unassign(text: &str, path: &Path) -> Result<(String, String)> {
+/// Removes the `dirs` entry naming `path` from the grant's `dirs`.
+pub fn unassign(text: &str, path: &Path, grant: &str) -> Result<String> {
     let mut doc = parse(text)?;
     let Some(grants) = doc.get_mut("grant").and_then(Item::as_array_of_tables_mut) else {
         bail!("the config has no [[grant]] blocks");
     };
-    let mut found = None;
-    for table in grants.iter_mut() {
-        let id = table
-            .get("id")
-            .and_then(Item::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let Some(dirs) = table.get_mut("dirs").and_then(Item::as_array_mut) else {
-            continue;
-        };
-        let at = dirs
-            .iter()
-            .position(|v| v.as_str().is_some_and(|e| names(e, path)));
-        if let Some(i) = at {
+    let at = grants
+        .iter_mut()
+        .filter(|t| t.get("id").and_then(Item::as_str) == Some(grant))
+        .find_map(|table| {
+            let dirs = table.get_mut("dirs").and_then(Item::as_array_mut)?;
+            let i = dirs.iter().position(|v| names(v, path))?;
             dirs.remove(i);
-            found = Some(id);
-            break;
-        }
-    }
-    if let Some(id) = found {
-        return Ok((doc.to_string(), id));
+            Some(())
+        });
+    if at.is_some() {
+        return Ok(doc.to_string());
     }
     bail!(
-        "{} isn't listed as a grant directory in the config",
+        "{} isn't one of grant {grant}'s directories in the config",
         paths::display(path)
     )
 }
@@ -137,10 +155,32 @@ id = "B"
         assert!(assign(TEXT, "A", "/r/a").is_err());
         assert!(assign(TEXT, "Z", "/r/z").is_err());
 
-        let (removed, grant) = unassign(TEXT, Path::new("/r/a")).unwrap();
-        assert_eq!(grant, "A");
+        let removed = unassign(TEXT, Path::new("/r/a"), "A").unwrap();
         assert!(removed.contains("dirs = []"), "{removed}");
-        assert!(unassign(TEXT, Path::new("/r/elsewhere")).is_err());
+        assert!(unassign(TEXT, Path::new("/r/a"), "B").is_err());
+        assert!(unassign(TEXT, Path::new("/r/elsewhere"), "A").is_err());
+    }
+
+    #[test]
+    fn handles_entries_with_shares() {
+        let text = TEXT.replace(
+            r#"dirs = ["/r/a"]"#,
+            r#"dirs = ["/r/a@0.25", { path = "/r/x@2024" }]"#,
+        );
+        // The same directory, whatever its share, is already listed.
+        assert!(assign(&text, "A", "/r/a").is_err());
+        assert!(assign(&text, "A", "/r/x@2024").is_err());
+        // Sharing it with B.
+        let shared = assign(&text, "B", "/r/a").unwrap();
+        assert!(shared.contains(r#"dirs = ["/r/a"]"#), "{shared}");
+        // A name that looks like a share is written as a table.
+        let odd = assign(&text, "B", "/r/b@1").unwrap();
+        assert!(odd.contains(r#"{ path = "/r/b@1" }"#), "{odd}");
+        // Removing finds entries with shares and tables.
+        let removed = unassign(&text, Path::new("/r/a"), "A").unwrap();
+        assert!(!removed.contains("/r/a@0.25"), "{removed}");
+        let removed = unassign(&text, Path::new("/r/x@2024"), "A").unwrap();
+        assert!(!removed.contains("x@2024"), "{removed}");
     }
 
     #[test]

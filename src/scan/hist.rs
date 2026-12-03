@@ -109,6 +109,27 @@ impl Agg {
         }
     }
 
+    /// `share` of the totals and histograms, each rounded: one grant's part
+    /// of a shared directory (§7.3). Times are kept as they are.
+    pub fn scaled(&self, share: f64) -> Agg {
+        if share >= 1.0 {
+            return self.clone();
+        }
+        let part = |n: u64| (n as f64 * share).round() as u64;
+        let count = |c: Count| Count {
+            files: part(c.files),
+            bytes: part(c.bytes),
+        };
+        Agg {
+            bytes: part(self.bytes),
+            files: part(self.files),
+            unreadable: part(self.unreadable),
+            sizes: self.sizes.map(count),
+            months: self.months.iter().map(|(m, c)| (*m, count(*c))).collect(),
+            ..self.clone()
+        }
+    }
+
     /// Totals only, for a directory measured without walking it.
     /// The totals of a directory that's measured but not walked (an
     /// environment or cache). Its files' modification times aren't read, so

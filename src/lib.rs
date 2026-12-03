@@ -15,6 +15,7 @@ pub mod jobs;
 pub mod paths;
 pub mod policy;
 pub mod scan;
+pub mod shares;
 pub mod sys;
 pub mod table;
 pub mod tasks;

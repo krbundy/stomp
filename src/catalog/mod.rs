@@ -354,7 +354,9 @@ impl Catalog {
             for root in &m.roots {
                 let path = root.path.to_string_lossy();
                 let backend = root.backend.as_str();
-                for (kind, u) in [("root", &root.total), ("unassigned", &root.unassigned)] {
+                // Only what's outside grant directories: reports work out the
+                // parts of shared directories left over from the samples below.
+                for (kind, u) in [("root", &root.total), ("unassigned", &root.outside)] {
                     insert.execute(params![
                         id,
                         kind,
@@ -367,20 +369,20 @@ impl Catalog {
                     ])?;
                 }
             }
-            for grant in &m.grants {
-                for dir in &grant.dirs {
-                    let Some(u) = &dir.usage else { continue };
-                    insert.execute(params![
-                        id,
-                        "grant_dir",
-                        dir.path.to_string_lossy(),
-                        grant.id,
-                        m.roots[dir.root].backend.as_str(),
-                        to_db(u.bytes),
-                        to_db(u.files),
-                        u.newest_change
-                    ])?;
-                }
+            // Each grant directory once, whole, labelled with its grant, or
+            // with how it was divided (`A@0.25+B@0.75`) if it was shared.
+            for dir in &m.dirs {
+                let Some(u) = &dir.usage else { continue };
+                insert.execute(params![
+                    id,
+                    "grant_dir",
+                    dir.path.to_string_lossy(),
+                    dir.shares.label(),
+                    m.roots[dir.root].backend.as_str(),
+                    to_db(u.bytes),
+                    to_db(u.files),
+                    u.newest_change
+                ])?;
             }
         }
         tx.commit()?;
@@ -424,8 +426,9 @@ fn sample_from_row(row: &rusqlite::Row) -> rusqlite::Result<Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attribution::{DirUsage, GrantUsage, RootUsage};
+    use crate::attribution::{ClaimUsage, DirUsage, GrantUsage, RootUsage};
     use crate::fs::{BackendKind, Usage};
+    use crate::shares::Shares;
     use jiff::Timestamp;
 
     fn usage(bytes: u64, files: u64) -> Usage {
@@ -447,26 +450,56 @@ mod tests {
             roots: vec![RootUsage {
                 path: "/home/u".into(),
                 backend: BackendKind::Ceph,
-                total: usage(300, 3),
-                unassigned: usage(100, 1),
+                total: usage(340, 7),
+                // Includes a part of the shared directory no grant takes.
+                unassigned: usage(110, 2),
+                outside: usage(100, 1),
                 quota: None,
             }],
             grants: vec![GrantUsage {
                 id: "A".into(),
-                total: usage(200, 2),
+                total: usage(230, 5),
                 dirs: vec![
                     DirUsage {
                         path: "/home/u/a".into(),
                         root: 0,
+                        share: 1.0,
                         usage: Some(usage(200, 2)),
+                    },
+                    DirUsage {
+                        path: "/home/u/s".into(),
+                        root: 0,
+                        share: 0.75,
+                        usage: Some(usage(30, 3)),
                     },
                     DirUsage {
                         path: "/home/u/missing".into(),
                         root: 0,
+                        share: 1.0,
                         usage: None,
                     },
                 ],
             }],
+            dirs: vec![
+                ClaimUsage {
+                    path: "/home/u/a".into(),
+                    root: 0,
+                    shares: Shares::whole("A"),
+                    usage: Some(usage(200, 2)),
+                },
+                ClaimUsage {
+                    path: "/home/u/s".into(),
+                    root: 0,
+                    shares: Shares::new(vec![("A".into(), 0.75)]),
+                    usage: Some(usage(40, 4)),
+                },
+                ClaimUsage {
+                    path: "/home/u/missing".into(),
+                    root: 0,
+                    shares: Shares::whole("A"),
+                    usage: None,
+                },
+            ],
             warnings: vec![],
         };
         catalog.record(&m, "login1").unwrap();
@@ -474,9 +507,14 @@ mod tests {
 
         let samples = catalog.samples(None, None).unwrap();
         let kinds: Vec<&str> = samples.iter().map(|s| s.kind.as_str()).collect();
-        assert_eq!(kinds, ["root", "unassigned", "grant_dir"]);
+        assert_eq!(kinds, ["root", "unassigned", "grant_dir", "grant_dir"]);
+        // Only what's outside grant directories is recorded as unassigned.
+        assert_eq!(samples[1].bytes, 100);
         assert_eq!(samples[2].grant_id.as_deref(), Some("A"));
         assert_eq!(samples[2].bytes, 200);
+        // The shared directory is recorded whole, with how it was divided.
+        assert_eq!(samples[3].grant_id.as_deref(), Some("A@0.75"));
+        assert_eq!(samples[3].bytes, 40);
 
         assert!(
             catalog

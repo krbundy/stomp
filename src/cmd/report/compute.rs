@@ -41,31 +41,39 @@ pub struct Row {
     pub by_log: u64,
     pub by_task: u64,
     pub by_workdir: u64,
+    /// Jobs whose hours are divided among several grants, because they ran
+    /// in a shared directory (§15.1). The row has only its share of them.
+    pub split: u64,
 }
 
 impl Row {
-    fn add(&mut self, job: &Job, by: By, rates: &Rates) {
+    /// Adds `share` of a job's hours. A job counts whole in `jobs`.
+    fn add(&mut self, job: &Job, by: By, share: f64, split: bool, rates: &Rates) {
         self.jobs += 1;
         if !job.finished() {
             self.running += 1;
         } else if job.state != "COMPLETED" {
             self.not_completed += 1;
         }
-        self.cpu_hours += job.cpu_hours();
-        self.gpu_hours += job.gpu_hours();
+        self.cpu_hours += job.cpu_hours() * share;
+        self.gpu_hours += job.gpu_hours() * share;
         if let Some(b) = job.billing_hours() {
-            *self.billing_hours.get_or_insert(0.0) += b;
+            *self.billing_hours.get_or_insert(0.0) += b * share;
         }
         if rates.per_cpu_hour.is_some() || rates.per_gpu_hour.is_some() {
-            *self.estimated_cost.get_or_insert(0.0) += job.cpu_hours()
+            *self.estimated_cost.get_or_insert(0.0) += (job.cpu_hours()
                 * rates.per_cpu_hour.unwrap_or(0.0)
-                + job.gpu_hours() * rates.per_gpu_hour.unwrap_or(0.0);
+                + job.gpu_hours() * rates.per_gpu_hour.unwrap_or(0.0))
+                * share;
         }
         match by {
             By::Log => self.by_log += 1,
             By::Task => self.by_task += 1,
             By::Workdir => self.by_workdir += 1,
             By::None => {}
+        }
+        if split {
+            self.split += 1;
         }
     }
 
@@ -79,31 +87,41 @@ impl Row {
         .filter(|(_, n)| *n > 0)
         .map(|(label, n)| format!("{label} {n}"))
         .collect();
-        if parts.is_empty() {
+        let text = if parts.is_empty() {
             "—".to_string()
         } else {
             parts.join(", ")
+        };
+        if self.split > 0 {
+            format!("{text} ({} split)", self.split)
+        } else {
+            text
         }
     }
 }
 
 /// Builds per-grant (and optionally per-month) rows for the jobs in range.
+/// A job divided among grants is in each of their rows, with its share of
+/// the hours.
 pub fn rows(cfg: &Config, jobs: &[Job], attributor: &Attributor, by_month: bool) -> Vec<Row> {
     let mut grouped: BTreeMap<(Option<String>, String), Row> = BTreeMap::new();
     for job in jobs {
-        let (grant, by) = attributor.attribute(job);
+        let (shares, by) = attributor.attribute(job);
         let month = by_month.then(|| {
             let when = job.end_time.or(job.start_time).unwrap_or_default();
             local_date(when).get(..7).unwrap_or_default().to_string()
         });
-        let row = grouped
-            .entry((month.clone(), grant.clone()))
-            .or_insert_with(|| Row {
-                month,
-                grant,
-                ..Row::default()
-            });
-        row.add(job, by, &cfg.rates);
+        let split = shares.parts().len() > 1;
+        for (grant, share) in shares.parts() {
+            let row = grouped
+                .entry((month.clone(), grant.clone()))
+                .or_insert_with(|| Row {
+                    month: month.clone(),
+                    grant: grant.clone(),
+                    ..Row::default()
+                });
+            row.add(job, by, *share, split, &cfg.rates);
+        }
     }
     // Largest first within each month; stomp's overhead and unassigned last.
     let mut rows: Vec<Row> = grouped.into_values().collect();
@@ -152,10 +170,10 @@ pub fn compute(cfg: &Config, data_dir: &Path, args: &ComputeArgs) -> Result<()> 
             return Ok(());
         }
     }
-    emit(args.format, &rows, || table(&rows, args.by_month))
+    emit(args.format, &rows, || table(&rows, &jobs, args.by_month))
 }
 
-fn table(rows: &[Row], by_month: bool) -> Table {
+fn table(rows: &[Row], jobs: &[Job], by_month: bool) -> Table {
     let billing = rows.iter().any(|r| r.billing_hours.is_some());
     let cost = rows.iter().any(|r| r.estimated_cost.is_some());
     let mut columns = Vec::new();
@@ -202,8 +220,6 @@ fn table(rows: &[Row], by_month: bool) -> Table {
         }
         cells.push(r.attributed_by());
         t.row(cells);
-        total.jobs += r.jobs;
-        total.not_completed += r.not_completed;
         total.cpu_hours += r.cpu_hours;
         total.gpu_hours += r.gpu_hours;
         if let Some(b) = r.billing_hours {
@@ -213,6 +229,12 @@ fn table(rows: &[Row], by_month: bool) -> Table {
             *total.estimated_cost.get_or_insert(0.0) += c;
         }
     }
+    // Counted from the jobs, since a divided job is in several rows.
+    total.jobs = jobs.len() as u64;
+    total.not_completed = jobs
+        .iter()
+        .filter(|j| j.finished() && j.state != "COMPLETED")
+        .count() as u64;
     t.rule();
     let mut cells = Vec::new();
     if by_month {

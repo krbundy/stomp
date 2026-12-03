@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::catalog::{Catalog, Sample};
 use crate::cmd::{Format, day_start, local_time, open_catalog};
 use crate::config::Config;
+use crate::shares::Shares;
 use crate::table::{Align, Document, Table, csv_from_rows};
 use crate::units::format_bytes;
 
@@ -52,32 +53,43 @@ struct Point {
     files: u64,
 }
 
-/// Sums samples per grant (by the current config, §8.2), plus unassigned and total.
+/// Sums samples per grant (by the current config, §8.2), plus unassigned and
+/// total. Shared directories are divided by their current shares, or by the
+/// shares recorded with them if the config no longer lists them.
 pub fn totals_by_grant(cfg: &Config, samples: &[Sample]) -> BTreeMap<String, (u64, u64)> {
-    let current: HashMap<String, &str> = cfg
-        .grants
-        .iter()
-        .flat_map(|g| {
-            g.dirs
-                .iter()
-                .map(move |d| (d.path.to_string_lossy().into_owned(), g.id.as_str()))
-        })
+    let current: HashMap<String, Shares> = cfg
+        .claims()
+        .into_iter()
+        .map(|c| (c.dir.path.to_string_lossy().into_owned(), c.shares))
         .collect();
     let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut add = |label: &str, bytes: u64, files: u64| {
+        let entry = totals.entry(label.to_string()).or_default();
+        entry.0 += bytes;
+        entry.1 += files;
+    };
     for s in samples {
-        let label = match s.kind.as_str() {
-            "grant_dir" => current
-                .get(&s.path)
-                .map(|g| g.to_string())
-                .or_else(|| s.grant_id.clone())
-                .unwrap_or_else(|| "?".to_string()),
-            "unassigned" => UNASSIGNED.to_string(),
-            "root" => TOTAL.to_string(),
-            _ => continue,
-        };
-        let entry = totals.entry(label).or_default();
-        entry.0 += s.bytes;
-        entry.1 += s.files;
+        match s.kind.as_str() {
+            "grant_dir" => {
+                let shares = current.get(&s.path).cloned().unwrap_or_else(|| {
+                    s.grant_id
+                        .as_deref()
+                        .map(Shares::from_label)
+                        .unwrap_or_default()
+                });
+                let (bytes, rest_bytes) = shares.divide(s.bytes);
+                let (files, rest_files) = shares.divide(s.files);
+                for (i, id) in shares.ids().enumerate() {
+                    add(id, bytes[i], files[i]);
+                }
+                if rest_bytes > 0 || rest_files > 0 {
+                    add(UNASSIGNED, rest_bytes, rest_files);
+                }
+            }
+            "unassigned" => add(UNASSIGNED, s.bytes, s.files),
+            "root" => add(TOTAL, s.bytes, s.files),
+            _ => {}
+        }
     }
     totals
 }
@@ -289,6 +301,44 @@ fn pivot(points: &[Point]) -> Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divides_shared_directories_by_the_current_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("shared")).unwrap();
+        let text = format!(
+            "general.roots = [\"{r}\"]\n[[grant]]\nid = \"A\"\ndirs = [\"{r}/shared@0.25\"]\n[[grant]]\nid = \"B\"\ndirs = [\"{r}/shared@0.5\"]\n",
+            r = root.display()
+        );
+        let cfg = Config::parse(&text, Path::new("t.toml")).unwrap();
+        let sample = |kind: &str, path: &str, grant: Option<&str>, bytes: u64| Sample {
+            measurement_id: 1,
+            taken_at: 0,
+            kind: kind.into(),
+            path: path.into(),
+            grant_id: grant.map(Into::into),
+            bytes,
+            files: bytes / 10,
+        };
+        let shared = root.join("shared").display().to_string();
+        let totals = totals_by_grant(
+            &cfg,
+            &[
+                sample("root", "/r", None, 1500),
+                sample("unassigned", "/r", None, 100),
+                // Recorded as A's alone, but the config now shares it.
+                sample("grant_dir", &shared, Some("A"), 1000),
+                // No longer in the config: divided as recorded.
+                sample("grant_dir", "/r/old", Some("A@0.5+C@0.5"), 400),
+            ],
+        );
+        assert_eq!(totals["A"], (250 + 200, 25 + 20));
+        assert_eq!(totals["B"], (500, 50));
+        assert_eq!(totals["C"], (200, 20));
+        assert_eq!(totals[UNASSIGNED], (100 + 250, 10 + 25));
+        assert_eq!(totals[TOTAL].0, 1500);
+    }
 
     #[test]
     fn integrates_tb_months() {

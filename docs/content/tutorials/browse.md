@@ -174,10 +174,23 @@ To undo it, press `g` on the same directory. The first choice is now
 ```text
   59.0 GiB █····┌ Grant for ~/scratch ─────────────────────────────────────────┐
    7.3 GiB ·····│Remove from grant NSF-2231                                    │
-   5.0 GiB ·····│USDA-1180  Coastal marsh mapping                              │
-   3.5 GiB ·····│EPSCOR-T2  Forest plot remote sensing                         │
+   5.0 GiB ·····│Share with USDA-1180  Coastal marsh mapping                   │
+   3.5 GiB ·····│Share with EPSCOR-T2  Forest plot remote sensing              │
  202.9 KiB ·····└ ⏎ choose · Esc cancel ───────────────────────────────────────┘
 ```
+
+The other choices share the directory instead: "Share with USDA-1180" adds
+`"~/scratch"` to `USDA-1180`'s `dirs` too, so the two grants split it evenly,
+and the status line says so:
+
+```text
+Added ~/scratch to grant USDA-1180; it's divided NSF-2231 50%, USDA-1180 50% (the previous config is ~/.config/stomp/config.toml.bak).
+```
+
+For an uneven split, edit the shares in the config afterwards, for example
+`"~/scratch@0.25"`; see [Shared directories](@/concepts/grants-and-roots.md#shared-directories).
+A shared directory's GRANT column shows each grant's share, and the header
+names them all when you're inside it.
 
 {% note() %}
 Moving a directory between grants moves its history too: usage samples and

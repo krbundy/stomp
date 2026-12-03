@@ -8,7 +8,7 @@ use ratatui::widgets::{
     Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
 };
 
-use super::model::{App, Kind, Location, Mark, Popup, mark_text};
+use super::model::{App, GrantChoice, Kind, Location, Mark, Popup, mark_text};
 use crate::paths;
 use crate::units::{format_bytes, format_count, format_hours};
 
@@ -151,19 +151,33 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Location::Roots => first.push(Span::raw("your roots")),
         Location::Dir(d) => first.push(Span::raw(paths::display(d))),
     }
-    if let Some(g) = app.here_grant() {
-        first.push(Span::raw("   "));
-        first.push(Span::styled(
-            format!("grant {}", g.id),
-            Style::new()
-                .fg(grant_color(app, &g.id))
-                .add_modifier(Modifier::BOLD),
-        ));
-        if let Some(end) = g.end {
+    let here = app.here_shares();
+    if !here.is_empty() {
+        first.push(Span::raw(if here.parts().len() == 1 {
+            "   grant "
+        } else {
+            "   grants "
+        }));
+        for (i, (id, share)) in here.parts().iter().enumerate() {
+            if i > 0 {
+                first.push(Span::raw(", "));
+            }
+            let mut text = id.clone();
+            if !here.is_whole() {
+                text += &format!(" {}", crate::shares::percent(*share));
+            }
             first.push(Span::styled(
-                format!(" (ends {end})"),
-                Style::new().fg(Color::DarkGray),
+                text,
+                Style::new()
+                    .fg(grant_color(app, id))
+                    .add_modifier(Modifier::BOLD),
             ));
+            if let Some(end) = app.cfg.grant(id).and_then(|g| g.end) {
+                first.push(Span::styled(
+                    format!(" (ends {end})"),
+                    Style::new().fg(Color::DarkGray),
+                ));
+            }
         }
     }
     let known: Vec<_> = app.entries.iter().filter_map(|e| e.usage).collect();
@@ -234,7 +248,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 None => ("…".into(), 0.0, String::new(), String::new()),
             };
             let excluded = e.marks.iter().any(|m| matches!(m, Mark::Excluded(_)));
-            let mut name_style = match &e.grant {
+            let mut name_style = match e.shares.ids().next() {
                 Some(g) => Style::new().fg(grant_color(app, g)),
                 None => Style::new(),
             };
@@ -269,10 +283,11 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     Style::new().fg(Color::Yellow),
                 ));
             }
-            let grant = e.grant.clone().unwrap_or_default();
+            let grant = e.shares.display();
             let grant_style = Style::new().fg(e
-                .grant
-                .as_deref()
+                .shares
+                .ids()
+                .next()
                 .map_or(Color::Reset, |g| grant_color(app, g)));
             Row::new(vec![
                 Cell::from(Line::from(size).right_aligned()),
@@ -287,12 +302,20 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
             ])
         })
         .collect();
+    // Wide enough for shared directories' grants, within reason.
+    let grant_width = app
+        .entries
+        .iter()
+        .map(|e| e.shares.display().chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(12, 28) as u16;
     let widths = [
         Constraint::Length(10),
         Constraint::Length(10),
         Constraint::Length(11),
         Constraint::Length(5),
-        Constraint::Length(12),
+        Constraint::Length(grant_width),
         Constraint::Fill(1),
     ];
     let header = Row::new(vec![
@@ -315,13 +338,13 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_compute(frame: &mut Frame, app: &App, area: Rect) {
     let Some(panel) = &app.compute else { return };
-    let here = app.here_grant().map(|g| g.id.clone());
+    let here = app.here_shares();
     let rows: Vec<Row> = panel
         .rows
         .iter()
         .map(|r| {
             let mut style = Style::new().fg(grant_color(app, &r.grant));
-            if here.as_deref() == Some(r.grant.as_str()) {
+            if here.contains(&r.grant) {
                 style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
             Row::new(vec![
@@ -420,8 +443,11 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             frame.render_widget(Clear, rect);
             let items: Vec<ListItem> = options
                 .iter()
-                .map(|(label, grant)| {
-                    let color = grant.as_deref().map_or(Color::Red, |g| grant_color(app, g));
+                .map(|(label, choice)| {
+                    let color = match choice {
+                        GrantChoice::Add(g) => grant_color(app, g),
+                        GrantChoice::Remove(_) => Color::Red,
+                    };
                     ListItem::new(Span::styled(label.clone(), Style::new().fg(color)))
                 })
                 .collect();

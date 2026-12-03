@@ -4,7 +4,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::model::{App, Command, Kind, Location, Mark, Popup, Sort};
+use super::model::{App, Command, GrantChoice, Kind, Location, Mark, Popup, Sort};
 use super::view;
 use crate::config::Config;
 use crate::scan::ExcludeKind;
@@ -128,12 +128,12 @@ fn lists_measures_and_marks() {
     // before any directory had been measured.
     assert_eq!(app.selected_entry().unwrap().name, "alpha");
     let alpha = &app.entries[0];
-    assert_eq!(alpha.grant.as_deref(), Some("A"));
+    assert_eq!(alpha.shares.display(), "A");
     assert_eq!(alpha.usage.unwrap().bytes, 51_010);
     assert_eq!(alpha.usage.unwrap().files, 3);
     let projects = app.entries.iter().find(|e| e.name == "projects").unwrap();
     assert_eq!(projects.marks, [Mark::HoldsGrants(vec!["C".into()])]);
-    assert_eq!(projects.grant, None);
+    assert!(projects.shares.is_empty());
     let archived = app.entries.iter().find(|e| e.name == "archived").unwrap();
     assert!(archived.is_archived());
     assert_eq!(
@@ -196,7 +196,7 @@ fn assigns_directories_to_grants_in_the_config() {
         app.status
     );
     let loose = app.entries.iter().find(|e| e.name == "loose").unwrap();
-    assert_eq!(loose.grant.as_deref(), Some("B"));
+    assert_eq!(loose.shares.display(), "B");
     let text = std::fs::read_to_string(&f.config).unwrap();
     assert!(text.contains("# keep this comment"));
     // Written the way stomp shows paths (`~/...` when under $HOME).
@@ -211,25 +211,42 @@ fn assigns_directories_to_grants_in_the_config() {
         panic!("no grant picker");
     };
     assert_eq!(options[0].0, "Remove from grant B");
+    // ...then offers to share it.
+    assert_eq!(options[1].0, "Share with A");
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        app.entries
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("it's divided A 50%, B 50%"), "{status}");
+    let loose = app.entries.iter().find(|e| e.name == "loose").unwrap();
+    assert_eq!(loose.shares.display(), "A 50%, B 50%");
+
+    for id in ["B", "A"] {
+        select(&mut app, "loose");
+        key(&mut app, KeyCode::Char('g'));
+        let Some(Popup::Grants { options, .. }) = &app.popup else {
+            panic!("no grant picker");
+        };
+        let at = options
             .iter()
-            .find(|e| e.name == "loose")
-            .unwrap()
-            .grant,
-        None
-    );
+            .position(|o| o.1 == GrantChoice::Remove(id.into()))
+            .unwrap();
+        for _ in 0..at {
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+    }
+    let loose = app.entries.iter().find(|e| e.name == "loose").unwrap();
+    assert!(loose.shares.is_empty());
 
     // A directory inside another grant's can't be given to a second grant.
     let alpha_sub = f.root.join("alpha/sub");
     let err = app
-        .set_grant(&alpha_sub, Some("B"))
+        .set_grant(&alpha_sub, &GrantChoice::Add("B".into()))
         .unwrap_err()
         .to_string();
     assert!(err.contains("wasn't saved"), "{err}");
     let err = app
-        .set_grant(&alpha_sub, Some("A"))
+        .set_grant(&alpha_sub, &GrantChoice::Add("A".into()))
         .unwrap_err()
         .to_string();
     assert!(err.contains("already counts toward grant A"), "{err}");

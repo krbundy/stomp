@@ -23,8 +23,12 @@ fn detailed_scan(catalog: &Catalog) -> Result<ScanInfo> {
 }
 
 fn grant_label(cfg: &Config, path: &Path) -> String {
-    cfg.grant_for(path)
-        .map_or("—".to_string(), |g| g.id.clone())
+    let shares = cfg.shares_for(path);
+    if shares.is_empty() {
+        "—".to_string()
+    } else {
+        shares.display()
+    }
 }
 
 #[derive(Serialize)]
@@ -75,7 +79,7 @@ pub fn stale(
                 .find_map(|a| index.get(a))
                 .is_none_or(|parent| !is_stale(parent))
         })
-        .filter(|r| grant.is_none_or(|id| cfg.grant_for(&r.path).is_some_and(|g| g.id == id)))
+        .filter(|r| grant.is_none_or(|id| cfg.shares_for(&r.path).contains(id)))
         .collect();
     found.sort_by_key(|r| std::cmp::Reverse(r.agg.bytes));
     let total_bytes: u64 = found.iter().map(|r| r.agg.bytes).sum();

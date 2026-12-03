@@ -38,21 +38,60 @@ project, and it makes attribution exact. On CephFS the filesystem keeps
 running totals for every directory, so a grant's usage is just the sum of its
 directories' totals, available instantly.
 
-### One grant per directory
+### Shared directories
 
-A directory belongs to at most one grant, and one grant's directory can't be
-inside another grant's. stomp refuses a config that breaks this rule:
+Sometimes two grants really do pay for one project. List the directory in
+each grant, and stomp divides it between them, evenly unless you say
+otherwise:
+
+```toml
+[[grant]]
+id   = "NSF-2231"
+dirs = ["~/soil_carbon", "~/carbon_mapping@0.25"]
+
+[[grant]]
+id   = "USDA-1180"
+dirs = ["~/carbon_mapping"]
+```
+
+`@0.25` (or `@25%`) after a path is the grant's **share** of that directory.
+Here `NSF-2231` takes 25% of `~/carbon_mapping` and `USDA-1180`, which gives
+no share, takes what's left: 75%. The rules:
+
+- Shares that are written are kept. Grants that list the directory without
+  one split what's left evenly; with no shares written at all, that's an even
+  split.
+- Shares can't add up to more than 100%. If they add up to less and every
+  grant gave one, the rest is **unassigned**. So `"~/carbon_mapping@0.25"` in
+  a single grant claims a quarter of it and leaves the rest unassigned.
+- Everything under the directory is divided the same way: its size and file
+  count, its history and TB-months, its scan profiles, and the CPU and GPU
+  hours of jobs that ran in it.
+
+`stomp usage` lists the shared directories below its table, `stomp du` and
+`stomp tui` show the shares beside them, and `stomp report grant` counts the
+grant's share of each one.
+
+Shares belong to the directory as a whole. A grant can't take a share of a
+directory inside another grant's: one grant's directory still can't be
+inside another's, and stomp refuses a config that does that:
 
 ```text
 ~/soil_carbon/marsh_subset (grant USDA-1180) is inside ~/soil_carbon (grant NSF-2231); grant directories must not overlap
 ```
 
-Overlaps would make the totals ambiguous: a file would either count twice or
-need a rule for which grant wins. If two grants really share a project, give
-each its own subdirectory, or choose the grant that pays for most of it.
+Either list `~/soil_carbon` itself in both grants and share it, or give each
+grant its own subdirectory.
 
 Listing the same directory twice in one grant, or a directory inside another
-of the same grant's, is harmless: stomp warns and counts it once.
+of the same grant's, is harmless: stomp warns and counts it once. If the two
+entries give different shares, it's an error, since stomp can't tell which
+you meant.
+
+A directory whose name ends in `@` and a number, like `runs@2024`, would be
+read as a share. Write it as a table instead:
+`dirs = [{ path = "~/runs@2024" }]`, with `share = 0.25` inside the braces if
+it needs one.
 
 ### Directories must be inside a root
 
@@ -91,11 +130,13 @@ them with suggestions for slimming them down.
 Grant attribution is computed from the **current** config every time. Usage
 history, scans and job records are stored by path, not by grant. So if you
 move `~/soil_carbon_runs` from one grant to another, its whole history moves
-with it, and so do jobs attributed by working directory. Jobs you tagged
+with it, and so do jobs attributed by working directory. Changing a shared
+directory's shares re-divides its history the same way. Jobs you tagged
 explicitly with `stomp jobs log` or `stomp jobs retag` keep their grant.
 
 You can change the mapping by editing the config, or by pressing `g` in
-[`stomp tui`](@/tutorials/browse.md), which edits the file for you.
+[`stomp tui`](@/tutorials/browse.md), which edits the file for you. Adding a
+directory to a second grant there shares it between them.
 
 ## Grant IDs
 

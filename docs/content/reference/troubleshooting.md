@@ -26,12 +26,27 @@ that filesystem as a root:
 roots = ["~", "/project/rivera/alex"]
 ```
 
-### "a directory can belong to only one grant" or "grant directories must not overlap"
+### "grant directories must not overlap"
 
-Two grants claim the same directory, or one grant's directory is inside
-another's. Every file must count toward exactly one grant. Split the work
-into separate directories, or pick the grant that should own the parent. See
-[Grants, roots and directories](@/concepts/grants-and-roots.md).
+One grant's directory is inside another grant's. A file can't count toward
+one grant through a directory and toward another through the directory
+around it. Either list the outer directory in both grants, so they
+[share it](@/concepts/grants-and-roots.md#shared-directories), or split the
+work into separate directories.
+
+### "the shares of … add up to" or "leaving nothing for"
+
+Several grants list the same directory with shares (`"~/lab@0.6"`), and the
+shares add up to more than 100%, or they take all of it while another grant
+lists it without a share. Make the shares add up to at most 100%, or remove
+the directory from the grant that shouldn't have any.
+
+### "isn't a share"
+
+A `dirs` entry ends in `@` and a number that isn't a share between 0 and 1
+(or 0% and 100%), like `"~/lab@25"`. Write `@0.25` or `@25%`. If the number is
+part of the directory's name, write the entry as a table:
+`{ path = "~/runs@2024" }`.
 
 ### "unknown field"
 

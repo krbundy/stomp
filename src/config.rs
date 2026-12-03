@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::paths;
+use crate::shares::{self, Shares, percent};
 use crate::units;
 
 /// Grant IDs reserved for stomp's own report rows (compared case-insensitively).
@@ -140,8 +141,10 @@ struct RawGrant {
     pi: Option<String>,
     start: Option<toml::value::Datetime>,
     end: Option<toml::value::Datetime>,
+    /// Paths, optionally with a share (`"~/data@0.25"`), or tables
+    /// (`{ path = "~/data", share = 0.25 }`); checked by the validator.
     #[serde(default)]
-    dirs: Vec<String>,
+    dirs: Vec<toml::Value>,
 }
 
 /// Settings for the Slurm tasks stomp submits (§14).
@@ -347,6 +350,18 @@ pub struct GrantDir {
     pub exists: bool,
     /// Index into [`Config::roots`] of the root containing this directory.
     pub root: usize,
+    /// The grant's share of the directory: 1 unless the directory is shared
+    /// or only partly claimed (§7.3).
+    pub share: f64,
+    /// The share as written in the config, if one was.
+    pub written: Option<f64>,
+}
+
+/// A grant directory and how it's divided among the grants that list it.
+#[derive(Debug, Clone)]
+pub struct Claim<'a> {
+    pub dir: &'a GrantDir,
+    pub shares: Shares,
 }
 
 /// Errors that make a config unusable.
@@ -429,14 +444,47 @@ impl Config {
         self.grants.iter().find(|g| g.id == id)
     }
 
-    /// The grant whose directory contains `path` (or is `path`), if any.
-    pub fn grant_for(&self, path: &Path) -> Option<&Grant> {
+    /// The grants `path` belongs to, through the grant directory that is or
+    /// contains it, with each one's share. Empty when it's unassigned.
+    pub fn shares_for(&self, path: &Path) -> Shares {
+        let Some(dir) = self
+            .grants
+            .iter()
+            .flat_map(|g| &g.dirs)
+            .filter(|d| path.starts_with(&d.path))
+            .map(|d| &d.path)
+            .max_by_key(|p| p.as_os_str().len())
+        else {
+            return Shares::default();
+        };
+        self.shares_of(dir)
+    }
+
+    /// How the grant directory `dir` is divided: every grant listing it, with its share.
+    fn shares_of(&self, dir: &Path) -> Shares {
+        Shares::new(
+            self.grants
+                .iter()
+                .filter_map(|g| {
+                    let d = g.dirs.iter().find(|d| d.path == dir)?;
+                    Some((g.id.clone(), d.share))
+                })
+                .collect(),
+        )
+    }
+
+    /// Each grant directory once, in config order, with how it's divided.
+    pub fn claims(&self) -> Vec<Claim<'_>> {
+        let mut seen = HashSet::new();
         self.grants
             .iter()
-            .flat_map(|g| g.dirs.iter().map(move |d| (g, d)))
-            .filter(|(_, d)| path.starts_with(&d.path))
-            .max_by_key(|(_, d)| d.path.as_os_str().len())
-            .map(|(g, _)| g)
+            .flat_map(|g| &g.dirs)
+            .filter(|d| seen.insert(d.path.as_path()))
+            .map(|d| Claim {
+                dir: d,
+                shares: self.shares_of(&d.path),
+            })
+            .collect()
     }
 
     /// Grants that have a directory strictly inside `path`.
@@ -679,7 +727,11 @@ impl Validator {
                 ));
             }
             let mut dirs = Vec::new();
-            for d in &g.dirs {
+            for entry in &g.dirs {
+                let Some((d, written)) = self.dir_entry(id, entry) else {
+                    continue;
+                };
+                let d = d.as_str();
                 let Some(expanded) = self.expand(&format!("grant {id}: dirs"), d) else {
                     continue;
                 };
@@ -704,7 +756,13 @@ impl Validator {
                     }
                     continue;
                 };
-                dirs.push(GrantDir { path, exists, root });
+                dirs.push(GrantDir {
+                    path,
+                    exists,
+                    root,
+                    share: written.unwrap_or(1.0),
+                    written,
+                });
             }
 
             grants.push(Grant {
@@ -717,19 +775,132 @@ impl Validator {
             });
         }
         self.overlaps(&mut grants);
+        self.divide_shared(&mut grants);
         grants
     }
 
-    /// Enforces that no directory is claimed by two grants (§7.3), and drops a
-    /// grant's own duplicate or nested directories so they aren't counted twice.
+    /// A `dirs` entry's path and written share: `"~/data"`, `"~/data@0.25"`
+    /// or `{ path = "~/data", share = 0.25 }`.
+    fn dir_entry(&mut self, id: &str, entry: &toml::Value) -> Option<(String, Option<f64>)> {
+        let field = format!("grant {id}: dirs");
+        match entry {
+            toml::Value::String(text) => match shares::parse_entry(text) {
+                Ok((path, share)) => Some((path.to_string(), share)),
+                Err(e) => {
+                    self.error(format!(
+                        "{field}: {text:?}: {e} (if it's part of the directory's name, write {{ path = {text:?} }})"
+                    ));
+                    None
+                }
+            },
+            toml::Value::Table(t) => {
+                if let Some(key) = t.keys().find(|k| *k != "path" && *k != "share") {
+                    self.error(format!(
+                        "{field}: unknown key {key:?}; an entry is {{ path = \"...\", share = 0.25 }}"
+                    ));
+                    return None;
+                }
+                let Some(path) = t.get("path").and_then(toml::Value::as_str) else {
+                    self.error(format!("{field}: an entry written as a table needs a path"));
+                    return None;
+                };
+                let share = match t.get("share") {
+                    None => None,
+                    Some(v) => match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
+                        Some(s) if s > 0.0 && s <= 1.0 => Some(s),
+                        _ => {
+                            self.error(format!(
+                                "{field}: {path}: share must be a number more than 0 and at most 1, such as 0.25"
+                            ));
+                            return None;
+                        }
+                    },
+                };
+                Some((path.to_string(), share))
+            }
+            _ => {
+                self.error(format!(
+                    "{field}: each entry is a path, such as \"~/data\" or \"~/data@0.25\""
+                ));
+                None
+            }
+        }
+    }
+
+    /// Works out each grant's share of the directories several grants list
+    /// (§7.3): written shares are kept, and grants without one split what's
+    /// left evenly. What no grant takes is unassigned.
+    fn divide_shared(&mut self, grants: &mut [Grant]) {
+        let mut owners: Vec<(PathBuf, Vec<(usize, usize)>)> = Vec::new();
+        for (gi, g) in grants.iter().enumerate() {
+            for (di, d) in g.dirs.iter().enumerate() {
+                match owners.iter_mut().find(|(p, _)| *p == d.path) {
+                    Some((_, list)) => list.push((gi, di)),
+                    None => owners.push((d.path.clone(), vec![(gi, di)])),
+                }
+            }
+        }
+        for (path, list) in owners {
+            let shown = paths::display(&path);
+            let written: f64 = list
+                .iter()
+                .filter_map(|&(gi, di)| grants[gi].dirs[di].written)
+                .sum();
+            let unwritten: Vec<(usize, usize)> = list
+                .iter()
+                .copied()
+                .filter(|&(gi, di)| grants[gi].dirs[di].written.is_none())
+                .collect();
+            if written > 1.0 + 1e-9 {
+                let each: Vec<String> = list
+                    .iter()
+                    .filter_map(|&(gi, di)| {
+                        let w = grants[gi].dirs[di].written?;
+                        Some(format!("{} {}", grants[gi].id, percent(w)))
+                    })
+                    .collect();
+                self.error(format!(
+                    "the shares of {shown} add up to {} ({}); they can't be more than 100%",
+                    percent(written),
+                    each.join(", ")
+                ));
+                continue;
+            }
+            if unwritten.is_empty() {
+                continue;
+            }
+            let rest = 1.0 - written;
+            if rest < 1e-9 {
+                let ids: Vec<&str> = unwritten
+                    .iter()
+                    .map(|&(gi, _)| grants[gi].id.as_str())
+                    .collect();
+                self.error(format!(
+                    "{shown}: the shares written for it take all of it, leaving nothing for {}; give a share to each grant that lists it, or remove it from {}",
+                    ids.join(" and "),
+                    if ids.len() == 1 { "that grant" } else { "those grants" }
+                ));
+                continue;
+            }
+            let each = rest / unwritten.len() as f64;
+            for (gi, di) in unwritten {
+                grants[gi].dirs[di].share = each;
+            }
+        }
+    }
+
+    /// Enforces that one grant's directory isn't nested inside another's
+    /// (§7.3), and drops a grant's own duplicate or nested directories so
+    /// they aren't counted twice. Grants may list the very same directory:
+    /// they share it.
     fn overlaps(&mut self, grants: &mut [Grant]) {
-        let all: Vec<(usize, PathBuf)> = grants
+        let all: Vec<(usize, PathBuf, Option<f64>)> = grants
             .iter()
             .enumerate()
-            .flat_map(|(gi, g)| g.dirs.iter().map(move |d| (gi, d.path.clone())))
+            .flat_map(|(gi, g)| g.dirs.iter().map(move |d| (gi, d.path.clone(), d.written)))
             .collect();
-        for (i, (ga, a)) in all.iter().enumerate() {
-            for (gb, b) in &all[i + 1..] {
+        for (i, (ga, a, share_a)) in all.iter().enumerate() {
+            for (gb, b, share_b) in &all[i + 1..] {
                 let (outer, inner, inner_grant) = if b.starts_with(a) {
                     (a, b, *gb)
                 } else if a.starts_with(b) {
@@ -744,15 +915,19 @@ impl Validator {
                     } else {
                         "nested inside another of its directories"
                     };
-                    self.warn(format!(
-                        "grant {ida}: {} is listed {what}; it is counted once",
-                        paths::display(inner)
-                    ));
+                    if share_a != share_b {
+                        self.error(format!(
+                            "grant {ida}: {} is listed {what}, with a different share; list it once",
+                            paths::display(inner)
+                        ));
+                    } else {
+                        self.warn(format!(
+                            "grant {ida}: {} is listed {what}; it is counted once",
+                            paths::display(inner)
+                        ));
+                    }
                 } else if outer == inner {
-                    self.error(format!(
-                        "{} is claimed by both {ida} and {idb}; a directory can belong to only one grant",
-                        paths::display(a)
-                    ));
+                    // Shared by both grants; divided by `divide_shared`.
                 } else {
                     let (outer_id, inner_id) = if inner_grant == *gb {
                         (ida, idb)
@@ -1173,20 +1348,77 @@ mod tests {
     }
 
     #[test]
-    fn rejects_directory_claimed_by_two_grants() {
-        let f = Fixture::new(&["shared"]);
+    fn divides_a_directory_listed_by_several_grants() {
+        let f = Fixture::new(&["shared/sub", "partly", "mixed"]);
+        let cfg = f
+            .parse(
+                r#"
+                general.roots = ["ROOT"]
+                [[grant]]
+                id = "A"
+                dirs = ["ROOT/shared", "ROOT/partly@0.25", "ROOT/mixed@50%"]
+                [[grant]]
+                id = "B"
+                dirs = ["ROOT/shared", { path = "ROOT/mixed" }]
+                [[grant]]
+                id = "C"
+                dirs = ["ROOT/shared", { path = "ROOT/mixed", share = 0.1 }]
+                "#,
+            )
+            .unwrap();
+        let root = f.root();
+        let shares = |p: &str| cfg.shares_for(&root.join(p)).display();
+        // Evenly, without written shares; inside a shared directory too.
+        assert_eq!(shares("shared"), "A 33.3%, B 33.3%, C 33.3%");
+        assert_eq!(shares("shared/sub"), "A 33.3%, B 33.3%, C 33.3%");
+        // A share written by one grant alone leaves the rest unassigned.
+        assert_eq!(shares("partly"), "A 25%");
+        assert_eq!(cfg.shares_for(&root.join("partly")).unassigned(), 0.75);
+        // Grants without a share split what the written ones leave.
+        assert_eq!(shares("mixed"), "A 50%, B 40%, C 10%");
+        assert!(cfg.shares_for(&root).is_empty());
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+
+        // Each directory once, with its shares.
+        let claims = cfg.claims();
+        let paths: Vec<_> = claims.iter().map(|c| c.dir.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [root.join("shared"), root.join("partly"), root.join("mixed")]
+        );
+        assert_eq!(cfg.grant("B").unwrap().dirs[1].share, 0.4);
+    }
+
+    #[test]
+    fn rejects_shares_that_dont_add_up() {
+        let f = Fixture::new(&["d"]);
+        let two = |a: &str, b: &str| {
+            problems(f.parse(&format!(
+                "general.roots = [\"ROOT\"]\n[[grant]]\nid = \"A\"\ndirs = [{a}]\n[[grant]]\nid = \"B\"\ndirs = [{b}]\n"
+            )))
+        };
+        let msg = two(r#""ROOT/d@0.75""#, r#""ROOT/d@0.5""#);
+        assert!(msg.contains("add up to 125% (A 75%, B 50%)"), "{msg}");
+        let msg = two(r#""ROOT/d@100%""#, r#""ROOT/d""#);
+        assert!(msg.contains("leaving nothing for B"), "{msg}");
+        let msg = two(r#""ROOT/d@25""#, r#""ROOT/d""#);
+        assert!(msg.contains("@25 isn't a share"), "{msg}");
+        assert!(msg.contains("{ path = "), "{msg}");
+        let msg = two(r#"{ path = "ROOT/d", share = 2 }"#, r#""ROOT/d""#);
+        assert!(msg.contains("share must be a number"), "{msg}");
+        let msg = two(r#"{ dir = "ROOT/d" }"#, r#""ROOT/d""#);
+        assert!(msg.contains("unknown key \"dir\""), "{msg}");
+        let msg = two("3", r#""ROOT/d""#);
+        assert!(msg.contains("each entry is a path"), "{msg}");
+
+        // One grant listing a directory twice with different shares.
         let msg = problems(f.parse(
-            r#"
-            general.roots = ["ROOT"]
-            [[grant]]
-            id = "A"
-            dirs = ["ROOT/shared"]
-            [[grant]]
-            id = "B"
-            dirs = ["ROOT/shared"]
-            "#,
+            "general.roots = [\"ROOT\"]\n[[grant]]\nid = \"A\"\ndirs = [\"ROOT/d@0.5\", \"ROOT/d\"]\n",
         ));
-        assert!(msg.contains("claimed by both A and B"), "{msg}");
+        assert!(
+            msg.contains("listed twice, with a different share"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1337,9 +1569,9 @@ mod tests {
             )
             .unwrap();
         let root = f.root();
-        assert_eq!(cfg.grant_for(&root.join("alpha/sub")).unwrap().id, "A");
-        assert_eq!(cfg.grant_for(&root.join("beta")).unwrap().id, "B");
-        assert!(cfg.grant_for(&root).is_none());
+        assert_eq!(cfg.shares_for(&root.join("alpha/sub")), Shares::whole("A"));
+        assert_eq!(cfg.shares_for(&root.join("beta")), Shares::whole("B"));
+        assert!(cfg.shares_for(&root).is_empty());
         let within: Vec<_> = cfg
             .grants_within(&root)
             .iter()

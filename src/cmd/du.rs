@@ -53,11 +53,13 @@ pub fn run(cfg: Option<&Config>, path: Option<&Path>, depth: usize, format: Form
     Ok(())
 }
 
-/// The grant a directory belongs to, or which grants it contains.
+/// The grant a directory belongs to (or the grants sharing it), or which
+/// grants it contains.
 fn grant_label(cfg: Option<&Config>, path: &Path) -> String {
     let Some(cfg) = cfg else { return String::new() };
-    if let Some(g) = cfg.grant_for(path) {
-        return g.id.clone();
+    let shares = cfg.shares_for(path);
+    if !shares.is_empty() {
+        return shares.display();
     }
     let within = cfg.grants_within(path);
     if within.is_empty() {
@@ -107,9 +109,14 @@ fn collect(cfg: Option<&Config>, node: &Node, level: usize, depth: usize, out: &
         .saturating_sub(children.iter().map(|c| c.usage.files).sum());
     if bytes > 0 || files > 0 {
         let grant = match cfg {
-            Some(cfg) => cfg
-                .grant_for(&node.path)
-                .map_or_else(|| "—".to_string(), |g| g.id.clone()),
+            Some(cfg) => {
+                let shares = cfg.shares_for(&node.path);
+                if shares.is_empty() {
+                    "—".to_string()
+                } else {
+                    shares.display()
+                }
+            }
             None => String::new(),
         };
         out.push(Line {

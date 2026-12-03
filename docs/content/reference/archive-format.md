@@ -25,8 +25,10 @@ Inside the directory they're in `.stomp-archive/<archive-id>/`, next to a
 `SHA256SUMS` and `README.txt` are in `<base>/<grant>/<archive-id>/`.
 
 **Archive IDs** are `<grant>-<yyyymmdd>-<6 hex digits>`, for example
-`NSF-2231-20261118-bde0da`, or `unassigned-…` for a directory outside any
-grant.
+`NSF-2231-20261118-bde0da`, `shared-…` for a directory several grants
+[share](@/concepts/grants-and-roots.md#shared-directories), or
+`unassigned-…` for a directory outside any grant. The remote directory's
+`<grant>` is the same.
 
 ## How files are packed
 
@@ -61,7 +63,8 @@ zstdcat manifest.jsonl.zst | head -3
 ```
 
 - **The header** records the archive ID, the original path, grant, user,
-  host, stomp version, times, settings and totals.
+  host, stomp version, times, settings and totals. For a shared directory,
+  `grant` records how it was divided, such as `NSF-2231@0.25+USDA-1180@0.75`.
 - **Entries** have the relative `path` (base64-encoded if it isn't valid
   UTF-8), `kind` (`file`, `dir`, `symlink`, `hardlink`), the `chunk` it's in,
   `size`, `mode`, `mtime`, owner, and for files a BLAKE3 checksum of the

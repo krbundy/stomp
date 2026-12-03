@@ -62,9 +62,14 @@ pub trait Destination: Send + Sync {
     fn check(&self) -> Vec<Check>;
 }
 
-/// The directory for an archive's files: `<grant>/<archive id>`.
+/// The directory for an archive's files: `<grant>/<archive id>`, where a
+/// directory several grants share is `shared`. `grant` is the archive's
+/// grant label.
 pub fn archive_prefix(grant: Option<&str>, id: &str) -> String {
-    format!("{}/{id}", grant.unwrap_or("unassigned"))
+    let name = grant.map_or("unassigned".to_string(), |g| {
+        crate::shares::Shares::from_label(g).name().to_string()
+    });
+    format!("{name}/{id}")
 }
 
 /// Deletes everything stored for an archive under `prefix`. The manifest

@@ -10,6 +10,7 @@ use crate::attribution::{self, GrantUsage, Measurement, RootUsage};
 use crate::config::Config;
 use crate::fs::{self, Backend, BackendKind};
 use crate::paths;
+use crate::shares::Shares;
 use crate::table::{Align, Table, csv_row};
 use crate::units::{format_bytes, format_count};
 
@@ -152,6 +153,34 @@ fn render_table(cfg: &Config, m: &Measurement, markdown: bool) -> String {
     ]);
     out += &grants.render_as(markdown);
 
+    let shared: Vec<String> = m
+        .dirs
+        .iter()
+        .filter(|d| !d.shares.is_whole())
+        .map(|d| {
+            let size = d
+                .usage
+                .map_or(String::new(), |u| format!(" ({})", format_bytes(u.bytes)));
+            let rest = d.shares.unassigned();
+            let rest = if rest > 0.0 {
+                format!(", unassigned {}", crate::shares::percent(rest))
+            } else {
+                String::new()
+            };
+            format!(
+                "  {}{size}: {}{rest}\n",
+                paths::display(&d.path),
+                d.shares.display()
+            )
+        })
+        .collect();
+    if !shared.is_empty() {
+        out += "\nDivided among grants:\n";
+        for line in shared {
+            out += &line;
+        }
+    }
+
     if cfg.grants.is_empty() {
         out += "\nNo grants are defined yet: add [[grant]] blocks to your config.\n";
     }
@@ -175,6 +204,8 @@ pub struct Holding {
 }
 
 /// Remote holdings by destination and grant, from the catalog's archives.
+/// An archive of a shared directory is divided by the shares recorded with
+/// it, and counts as an archive of each of its grants.
 pub fn remote_holdings(archives: &[crate::catalog::CatalogArchive]) -> Vec<Holding> {
     let mut grouped: std::collections::BTreeMap<(String, String), Holding> = Default::default();
     for a in archives {
@@ -183,17 +214,26 @@ pub fn remote_holdings(archives: &[crate::catalog::CatalogArchive]) -> Vec<Holdi
         if !held {
             continue;
         }
-        let grant = a.grant.clone().unwrap_or_else(|| "(unassigned)".into());
-        let h = grouped
-            .entry((a.destination.clone(), grant.clone()))
-            .or_insert_with(|| Holding {
-                destination: a.destination.clone(),
-                grant,
-                ..Holding::default()
-            });
-        h.archives += 1;
-        h.bytes += a.bytes;
-        h.compressed += a.compressed;
+        let shares = a
+            .grant
+            .as_deref()
+            .map(Shares::from_label)
+            .unwrap_or_default()
+            .with_rest("(unassigned)");
+        let (bytes, _) = shares.divide(a.bytes);
+        let (compressed, _) = shares.divide(a.compressed);
+        for (i, grant) in shares.ids().enumerate() {
+            let h = grouped
+                .entry((a.destination.clone(), grant.to_string()))
+                .or_insert_with(|| Holding {
+                    destination: a.destination.clone(),
+                    grant: grant.to_string(),
+                    ..Holding::default()
+                });
+            h.archives += 1;
+            h.bytes += bytes[i];
+            h.compressed += compressed[i];
+        }
     }
     grouped.into_values().collect()
 }
@@ -291,4 +331,48 @@ fn render_csv(m: &Measurement) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::CatalogArchive;
+
+    #[test]
+    fn divides_holdings_of_shared_directories() {
+        let archive = |grant: Option<&str>, bytes: u64| CatalogArchive {
+            id: "x".into(),
+            source: "/r/x".into(),
+            grant: grant.map(Into::into),
+            destination: "nas".into(),
+            location: String::new(),
+            state: "complete".into(),
+            created_at: None,
+            finished_at: None,
+            files: 1,
+            bytes,
+            compressed: bytes / 2,
+            chunks: 1,
+            kept: 0,
+            skipped: 0,
+        };
+        let held = remote_holdings(&[
+            archive(Some("A"), 100),
+            archive(Some("A@0.25+B@0.75"), 400),
+            archive(Some("C@0.5"), 40),
+        ]);
+        let by_grant: Vec<(&str, u64, u64, u64)> = held
+            .iter()
+            .map(|h| (h.grant.as_str(), h.archives, h.bytes, h.compressed))
+            .collect();
+        assert_eq!(
+            by_grant,
+            [
+                ("(unassigned)", 1, 20, 10),
+                ("A", 2, 200, 100),
+                ("B", 1, 300, 150),
+                ("C", 1, 20, 10),
+            ]
+        );
+    }
 }
