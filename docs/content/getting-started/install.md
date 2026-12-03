@@ -62,7 +62,7 @@ Copy it to the cluster:
 
 ```sh
 ssh <cluster> 'mkdir -p ~/bin'
-scp dist/stomp-0.1.0-x86_64-linux <cluster>:bin/stomp
+scp dist/stomp-0.2.0-x86_64-linux <cluster>:bin/stomp
 ssh <cluster> 'chmod +x ~/bin/stomp && ~/bin/stomp --version'
 ```
 
@@ -96,7 +96,7 @@ stomp --version
 ```
 
 ```text
-stomp 0.1.0
+stomp 0.2.0
 ```
 
 ## Updating
